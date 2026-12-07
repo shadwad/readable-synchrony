@@ -1,8 +1,19 @@
 """Snakemake workflow for Readable Synchrony."""
 
+import sys
+
 PHASE = config.get("phase", "dev")
+PYTHON = sys.executable
 
 
 rule all:
     input:
-        [],
+        "figures/t1_inflation.pdf",
+
+
+rule figure_t1:
+    output:
+        pdf="figures/t1_inflation.pdf",
+        png="figures/t1_inflation.png",
+    shell:
+        '"{PYTHON}" -m readsync.plots t1 --pdf {output.pdf} --png {output.png}'
