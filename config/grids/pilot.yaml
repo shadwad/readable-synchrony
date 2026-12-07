@@ -1,0 +1,46 @@
+# Pilot phase grid (seeds 10,000-19,999).
+# Exploratory grid used for power analysis, compute budgeting, and preregistration.
+phase: pilot
+status: provisional
+
+seeds:
+  eval_start: 10000
+  n_eval: 10
+  calibration_start: 12000
+  n_calibration: 10
+  train_start: 14000
+  n_train: 20
+
+regime:
+  ongoing:
+    duration_s: 60.0
+    n_trials: 1
+    onset_rate_hz: 0.5
+  trial_structured:
+    duration_s: 2.0
+    n_trials: 30
+    lock_window_s: [1.00, 1.05]
+    p_lock: 0.8
+
+grid:
+  # Provisional factorial core and sweeps.
+  n_neurons: [2, 3, 5, 10, 20]
+  phi: [0.3, 0.6, 1.0]
+  nu_hz: [1.0, 3.0, 10.0]
+  lambda_bar_hz: [5.0, 20.0]
+  cv_g: [0.0, 0.25, 0.5, 1.0]
+  tau_g_ms: [20.0, 100.0, 500.0]
+  tau_s_ms: [100.0, 300.0]
+  dt_ms: 1.0
+  rate_compensation: true
+  gain_state_probs: [0.8, 0.2]
+
+evaluation:
+  target_far_hz: 0.1
+  latency_budget_ms: 100.0
+  pre_window_ms: 10.0
+  refractory_ms: 50.0
+  lag_grid_ms: [0.0, 10.0, 25.0, 50.0, 100.0, 200.0]
+  sesoi_pd: 0.05
+  uea_power_threshold: 0.8
+  unreadable_pd_threshold: 0.5

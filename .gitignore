@@ -1,0 +1,34 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.hypothesis/
+.snakemake/
+
+# Generated outputs (regenerable via workflow)
+results/
+figures/
+
+# Downloaded real data (fetched via documented script, never re-hosted)
+data/
+
+# Notebooks checkpoints
+.ipynb_checkpoints/
+
+# Editor / OS
+.DS_Store
+*.swp
+*~
+
+# Local-only documentation
+docs/

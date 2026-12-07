@@ -1,0 +1,8 @@
+"""Snakemake workflow for Readable Synchrony."""
+
+PHASE = config.get("phase", "dev")
+
+
+rule all:
+    input:
+        [],

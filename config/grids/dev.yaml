@@ -1,0 +1,44 @@
+# Development phase grid (seeds 0-9,999).
+# Small, fast smoke grid for development, debugging, and circuit tuning.
+phase: dev
+status: provisional
+
+seeds:
+  eval_start: 0
+  n_eval: 5
+  calibration_start: 1000
+  n_calibration: 5
+  train_start: 2000
+  n_train: 10
+
+regime:
+  ongoing:
+    duration_s: 30.0
+    n_trials: 1
+    onset_rate_hz: 0.5
+  trial_structured:
+    duration_s: 2.0
+    n_trials: 30
+    lock_window_s: [1.00, 1.05]
+    p_lock: 0.8
+
+grid:
+  n_neurons: [2, 5, 10]
+  phi: [0.6, 1.0]
+  nu_hz: [3.0, 10.0]
+  lambda_bar_hz: [20.0]
+  cv_g: [0.0, 0.5]
+  tau_g_ms: [100.0]
+  tau_s_ms: [300.0]
+  dt_ms: 1.0
+  rate_compensation: true
+  # Provisional two-state stationary probabilities [pi_low, pi_high] keeping g_low > 0 up to cv_g = 1.0.
+  gain_state_probs: [0.8, 0.2]
+
+evaluation:
+  target_far_hz: 0.1
+  latency_budget_ms: 100.0
+  pre_window_ms: 10.0
+  refractory_ms: 50.0
+  lag_grid_ms: [0.0, 10.0, 25.0, 50.0, 100.0, 200.0]
+  sesoi_pd: 0.05

@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "readsync"
+version = "0.1.0"
+description = "Readable Synchrony: quantifying how much offline-detected spike synchrony a spiking neuron can detect online in a single trial."
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "torch>=2.5",
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "elephant>=1.1",
+    "neo>=0.13",
+    "quantities>=0.16",
+    "pynwb>=2.8",
+    "dandi>=0.65",
+    "xarray>=2024.10",
+    "zarr>=2.18",
+    "snakemake>=8.20",
+    "pyyaml>=6.0",
+    "matplotlib>=3.9",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "hypothesis>=6.115",
+    "ruff>=0.8",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/readsync"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers"]
+filterwarnings = [
+    "ignore:The 'copy' argument in Quantity is deprecated:DeprecationWarning:elephant\\.",
+]
+markers = [
+    "slow: marks slow tests such as dt convergence checks (deselect with '-m \"not slow\"')",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = []

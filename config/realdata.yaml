@@ -1,0 +1,29 @@
+# Real-data protocol configuration.
+status: provisional
+
+dataset:
+  primary: TBD
+  candidates:
+    - name: brochier_2018_macaque_m1
+      source: gnode_gin
+      format: neo
+    - name: allen_visual_coding_neuropixels
+      source: allen_sdk_or_dandi
+      format: nwb
+    - name: ibl_neuropixels
+      source: ibl_or_dandi
+      format: nwb
+
+selection:
+  min_firing_rate_hz: 5.0
+  exclude_same_electrode_pairs: true
+  max_drift_criterion: TBD
+
+surrogates:
+  dither_half_width_ms: 5.0
+  n_surrogates: 100
+
+splits:
+  part_a_sessions: []
+  part_b_sessions: []
+  part_b_locked: true

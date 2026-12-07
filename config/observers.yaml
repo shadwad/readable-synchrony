@@ -1,0 +1,70 @@
+# Observer ladder specification.
+status: provisional
+
+ideal:
+  O1:
+    kind: hmm_smoother
+    causal: false
+    dtype: float64
+  O2:
+    kind: hmm_forward
+    causal: true
+    dtype: float64
+  O2_lag:
+    kind: hmm_fixed_lag
+    causal: true
+    lags_ms: [0.0, 10.0, 25.0, 50.0, 100.0, 200.0]
+    dtype: float64
+  O2_star:
+    kind: hmm_oracle_rate
+    causal: true
+    dtype: float64
+  O1f:
+    kind: hmm_fitted_smoother
+    causal: false
+    n_restarts: 5
+    dtype: float64
+  O2f:
+    kind: hmm_fitted_forward
+    causal: true
+    n_restarts: 5
+    dtype: float64
+
+uea:
+  methods:
+    - analytic_trial_by_trial
+    - analytic_trial_average
+  bin_widths_ms: [1.0, 5.0]
+  window_ms: 100.0
+  step_ms: 5.0
+  alpha: 0.05
+
+circuits:
+  modes: [rate, spiking]
+  parameterizations: [derived, tuned]
+  C_S:
+    tau_eps_ms: 1.5
+    delay_step_ms: 5.0
+    n_null_copies: 8
+    stagger_groups: auto
+  C_G:
+    tau_rate_trace_ms: 50.0
+  C_SG:
+    tau_eps_ms: 1.5
+    delay_step_ms: 5.0
+    n_null_copies: 8
+    stagger_groups: auto
+    tau_rate_trace_ms: 50.0
+
+learned:
+  L_SNN:
+    hidden_size: 64
+    max_delay_ms: 50.0
+    target_rate_hz: [1.0, 20.0]
+    sequence_s: 2.0
+    train_lag_ms: 25.0
+  L_GRU:
+    num_layers: 2
+    hidden_size: 64
+    sequence_s: 2.0
+    train_lag_ms: 25.0
