@@ -35,6 +35,13 @@ from readsync.hmm import (
     O2StarObserver,
 )
 from readsync.io import hash_canonical_object, load_results_zarr, save_results_zarr
+from readsync.learned import (
+    LearnedTrainingConfig,
+    LSNNObserver,
+    build_learned_observer,
+    inspect_delay_structure,
+    train_learned_observer,
+)
 from readsync.metrics import (
     AlarmMode,
     binwise_auc,
@@ -190,6 +197,7 @@ def _evaluate_per_seed_scores(
     alarm_mode: AlarmMode = "exceedance",
     spiking: bool = False,
     auc_scores: torch.Tensor | None = None,
+    auc_lag_steps: int = 0,
 ) -> dict[str, np.ndarray]:
     """Compute per-seed detection metrics and bin-wise AUC from stacked score tensors."""
     total_rows, n_steps = scores.shape
@@ -246,7 +254,10 @@ def _evaluate_per_seed_scores(
         n_hits[i] = m.n_hits
         n_fa[i] = m.n_false_alarms
         lat_med[i] = m.median_latency_s
-        auc_val[i] = binwise_auc(auc_3d[i], s_i)
+        if auc_lag_steps > 0 and auc_lag_steps < n_steps:
+            auc_val[i] = binwise_auc(auc_3d[i, :, auc_lag_steps:], s_i[:, :-auc_lag_steps])
+        else:
+            auc_val[i] = binwise_auc(auc_3d[i], s_i)
 
     return {
         "p_d": p_d,
@@ -3245,6 +3256,450 @@ def aggregate_results(
     return out_zarr
 
 
+def run_e5_learned(
+    grid_cfg: GridConfig,
+    obs_cfg: ObserversConfig,
+    output_path: Path,
+    *,
+    observers_yaml_path: Path | None = None,
+    e2_path: Path | None = None,
+    report_json_path: Path | None = None,
+    checkpoint_dir: Path | None = None,
+    device: str = "auto",
+    workers: int = 1,
+    max_epochs: int | None = None,
+    n_train_sequences: int | None = None,
+    n_val_sequences: int | None = None,
+    allow_unfrozen: bool = False,
+) -> Path:
+    """Train L-SNN and L-GRU on development seeds and evaluate across realistic conditions."""
+    del observers_yaml_path
+    _ensure_phase_execution_allowed(grid_cfg, allow_unfrozen=allow_unfrozen)
+    train_cfg = LearnedTrainingConfig.from_observers_config(obs_cfg)
+    if max_epochs is not None:
+        train_cfg = dataclasses.replace(train_cfg, max_epochs=int(max_epochs))
+
+    all_e2_conds, _ = _build_e2_conditions(grid_cfg)
+    real_conds = [c for c in all_e2_conds if c.gen_params.cv_g <= 0.5 + 1e-12]
+    if not real_conds:
+        real_conds = all_e2_conds
+    in_channels = max(c.gen_params.n_neurons for c in real_conds)
+
+    short_mode = grid_cfg.ongoing_duration_s <= 5.0
+    n_tr_seq = (
+        int(n_train_sequences)
+        if n_train_sequences is not None
+        else (24 if short_mode else 512)
+    )
+    n_va_seq = (
+        int(n_val_sequences)
+        if n_val_sequences is not None
+        else (8 if short_mode else 96)
+    )
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(max(1, int(workers)))
+    try:
+        families = ("L-SNN", "L-GRU")
+        seq_by_family = {
+            "L-SNN": obs_cfg.learned.lsnn_sequence_s,
+            "L-GRU": obs_cfg.learned.lgru_sequence_s,
+        }
+        models = {}
+        train_reports: dict[str, dict[str, Any]] = {}
+        delay_report: dict[str, Any] = {}
+        delay_arrays: dict[str, np.ndarray] = {}
+
+        for fam_idx, fam in enumerate(families):
+            model = build_learned_observer(
+                fam,
+                obs_cfg,
+                in_channels=in_channels,
+                dt_s=grid_cfg.dt_s,
+                init_seed=fam_idx,
+            )
+            seq_s = (
+                min(grid_cfg.ongoing_duration_s, seq_by_family[fam])
+                if short_mode
+                else seq_by_family[fam]
+            )
+            ckpt = (
+                checkpoint_dir / f"{fam.lower().replace('-', '_')}.pt"
+                if checkpoint_dir is not None
+                else None
+            )
+            train_reports[fam] = train_learned_observer(
+                model,
+                grid_cfg,
+                train_cfg=train_cfg,
+                device=device,
+                n_train_sequences=n_tr_seq,
+                n_val_sequences=n_va_seq,
+                sequence_s=seq_s,
+                checkpoint_path=ckpt,
+                use_curriculum=not short_mode,
+                train_phase="dev",
+            )
+            models[fam] = model
+            if isinstance(model, LSNNObserver):
+                insp = inspect_delay_structure(model)
+                delay_arrays["delays_ms_rounded"] = insp.pop("delays_ms_rounded")
+                delay_arrays["delays_ms_continuous"] = insp.pop("delays_ms_continuous")
+                delay_arrays["init_delays_ms"] = insp.pop("init_delays_ms")
+                delay_arrays["delay_shift_ms"] = insp.pop("delay_shift_ms")
+                delay_arrays["branch_weight_l2"] = insp.pop("branch_weight_l2")
+                delay_arrays["branch_weight_signed"] = insp.pop("branch_weight_signed")
+                delay_report = insp
+
+        # Reuse O2 metrics from e2_path only when provenance, phase, and seed axis match exactly.
+        e2_lookup: dict[str, dict[str, np.ndarray]] = {}
+        eval_seeds = grid_cfg.seeds.eval_seeds()
+        cal_seeds = grid_cfg.seeds.calibration_seeds()
+        expected_e2_hash = _provenance_hash(grid_cfg, obs_cfg, "e2_readability")
+        if e2_path is not None and e2_path.exists():
+            e2_ds = load_results_zarr(e2_path)
+            e2_obs = [str(o) for o in e2_ds.coords["observer"].values]
+            provenance_ok = (
+                e2_ds.attrs.get("phase") == grid_cfg.phase
+                and e2_ds.attrs.get("config_hash") == expected_e2_hash
+                and "O2" in e2_obs
+                and list(e2_ds.coords["seed"].values) == list(eval_seeds)
+            )
+            if provenance_ok:
+                io2 = e2_obs.index("O2")
+                for ci_e, cname in enumerate(e2_ds.coords["condition"].values):
+                    e2_lookup[str(cname)] = {
+                        "p_d": np.asarray(e2_ds["p_d"].values[ci_e, io2], dtype=np.float64),
+                        "far_achieved": np.asarray(
+                            e2_ds["far_achieved"].values[ci_e, io2], dtype=np.float64
+                        ),
+                        "latency_median_s": np.asarray(
+                            e2_ds["latency_median_s"].values[ci_e, io2], dtype=np.float64
+                        ),
+                        "auc_binwise": np.asarray(
+                            e2_ds["auc_binwise"].values[ci_e, io2], dtype=np.float64
+                        ),
+                        "threshold_calibrated": np.array(
+                            [float(e2_ds["threshold_calibrated"].values[ci_e, io2])],
+                            dtype=np.float64,
+                        ),
+                    }
+
+        ev_cfg = grid_cfg.evaluation
+
+        # Calibrate pooled condition-agnostic thresholds for L-SNN and L-GRU on stratified subset.
+        cal_subset = _select_stratified_realistic_subset(
+            real_conds,
+            list(range(len(real_conds))),
+            max_conditions=24,
+            seed_phase=grid_cfg.phase,
+            config_hash=grid_cfg.config_hash(),
+            seed=int(cal_seeds[0]),
+        )
+        cal_scores_agn: dict[str, list[tuple[torch.Tensor, torch.Tensor]]] = {
+            fam: [] for fam in families
+        }
+        for c_sub in cal_subset:
+            cb, ct = _generate_seed_stacked(c_sub, grid_cfg.phase, cal_seeds, stream="calibration")
+            s_mask = ct.S.clone()
+            for fam in families:
+                cal_scores_agn[fam].append((models[fam].score(cb), s_mask))
+            del cb, ct
+        agn_map: dict[str, float] = {}
+        agn_thresholds = np.empty(len(families), dtype=np.float64)
+        for fi, fam in enumerate(families):
+            cal_agn = calibrate_threshold(
+                cal_scores_agn[fam],
+                dt=grid_cfg.dt_s,
+                target_far_hz=ev_cfg.target_far_hz,
+                refractory_s=ev_cfg.refractory_s,
+                latency_budget_s=ev_cfg.latency_budget_s,
+                pre_window_s=ev_cfg.pre_window_s,
+                alarm_mode=ev_cfg.alarm_mode,
+                include_initial_episode=False,
+            )
+            agn_thresholds[fi] = float(cal_agn.threshold)
+            agn_map[fam] = float(cal_agn.threshold)
+        del cal_scores_agn
+        gc.collect()
+
+        obs_eval_names = ["O2", "L-SNN", "L-GRU"]
+        n_cond, n_obs, n_seed = len(real_conds), len(obs_eval_names), len(eval_seeds)
+        p_d = np.empty((n_cond, n_obs, n_seed), dtype=np.float64)
+        far_ach = np.empty((n_cond, n_obs, n_seed), dtype=np.float64)
+        lat_med = np.empty((n_cond, n_obs, n_seed), dtype=np.float64)
+        auc_bin = np.empty((n_cond, n_obs, n_seed), dtype=np.float64)
+        thresh_cal = np.empty((n_cond, n_obs), dtype=np.float64)
+        p_d_agn = np.empty((n_cond, len(families), n_seed), dtype=np.float64)
+        far_agn = np.empty((n_cond, len(families), n_seed), dtype=np.float64)
+
+        for ci, cond in enumerate(real_conds):
+            cal_b, cal_t = _generate_seed_stacked(
+                cond, grid_cfg.phase, cal_seeds, stream="calibration"
+            )
+            ev_b, ev_t = _generate_seed_stacked(cond, grid_cfg.phase, eval_seeds, stream="eval")
+            for oi, o_name in enumerate(obs_eval_names):
+                if o_name == "O2" and cond.name in e2_lookup:
+                    cached = e2_lookup[cond.name]
+                    p_d[ci, oi] = cached["p_d"]
+                    far_ach[ci, oi] = cached["far_achieved"]
+                    lat_med[ci, oi] = cached["latency_median_s"]
+                    auc_bin[ci, oi] = cached["auc_binwise"]
+                    thresh_cal[ci, oi] = float(cached["threshold_calibrated"][0])
+                    continue
+                if o_name == "O2":
+                    sc_cal = _score_observer_raw(
+                        "O2", cond, cal_b, grid_cfg=grid_cfg, obs_cfg=obs_cfg, truth=cal_t
+                    )
+                    sc_ev = _score_observer_raw(
+                        "O2", cond, ev_b, grid_cfg=grid_cfg, obs_cfg=obs_cfg, truth=ev_t
+                    )
+                    auc_lag_steps = 0
+                else:
+                    mdl = models[o_name]
+                    sc_cal = mdl.score(cal_b)
+                    sc_ev = mdl.score(ev_b)
+                    auc_lag_steps = round(mdl.train_lag_s / cond.gen_params.dt)
+
+                cal = calibrate_threshold(
+                    sc_cal,
+                    cal_t,
+                    dt=cond.gen_params.dt,
+                    target_far_hz=ev_cfg.target_far_hz,
+                    refractory_s=ev_cfg.refractory_s,
+                    latency_budget_s=ev_cfg.latency_budget_s,
+                    pre_window_s=ev_cfg.pre_window_s,
+                    alarm_mode=ev_cfg.alarm_mode,
+                    include_initial_episode=False,
+                )
+                res = _evaluate_per_seed_scores(
+                    sc_ev,
+                    ev_t,
+                    cal.threshold,
+                    n_seeds=n_seed,
+                    n_trials_per_seed=cond.n_trials,
+                    dt=cond.gen_params.dt,
+                    refractory_s=ev_cfg.refractory_s,
+                    latency_budget_s=ev_cfg.latency_budget_s,
+                    pre_window_s=ev_cfg.pre_window_s,
+                    alarm_mode=ev_cfg.alarm_mode,
+                    auc_lag_steps=auc_lag_steps,
+                )
+                p_d[ci, oi] = res["p_d"]
+                far_ach[ci, oi] = res["far_achieved"]
+                lat_med[ci, oi] = res["latency_median_s"]
+                auc_bin[ci, oi] = res["auc_binwise"]
+                thresh_cal[ci, oi] = float(cal.threshold)
+
+                if o_name in agn_map:
+                    fi = families.index(o_name)
+                    res_a = _evaluate_per_seed_scores(
+                        sc_ev,
+                        ev_t,
+                        agn_map[o_name],
+                        n_seeds=n_seed,
+                        n_trials_per_seed=cond.n_trials,
+                        dt=cond.gen_params.dt,
+                        refractory_s=ev_cfg.refractory_s,
+                        latency_budget_s=ev_cfg.latency_budget_s,
+                        pre_window_s=ev_cfg.pre_window_s,
+                        alarm_mode=ev_cfg.alarm_mode,
+                        auc_lag_steps=auc_lag_steps,
+                    )
+                    p_d_agn[ci, fi] = res_a["p_d"]
+                    far_agn[ci, fi] = res_a["far_achieved"]
+
+        # Holm-adjusted TOST gap decomposition (Delta_I = O2 - learned) across realistic conditions.
+        sesoi = ev_cfg.sesoi_pd
+        n_tost_boot = 10_000 if n_cond >= 20 else 2000
+        rng_tost = make_rngs(
+            grid_cfg.phase,
+            _provenance_hash(grid_cfg, obs_cfg, "e5_learned"),
+            int(eval_seeds[0]),
+            stream="tost_bootstrap",
+        ).numpy_rng
+        gap_names = ["delta_I_LSNN", "delta_I_LGRU"]
+        gap_mean = np.empty((n_cond, 2), dtype=np.float64)
+        gap_ci95_lo = np.empty((n_cond, 2), dtype=np.float64)
+        gap_ci95_hi = np.empty((n_cond, 2), dtype=np.float64)
+        gap_p_tost = np.empty((n_cond, 2), dtype=np.float64)
+        gap_p_subst = np.empty((n_cond, 2), dtype=np.float64)
+        gap_outcome_raw = np.empty((n_cond, 2), dtype=object)
+
+        for gi, fam_obs_idx in enumerate((1, 2)):
+            for ci in range(n_cond):
+                diffs = p_d[ci, 0] - p_d[ci, fam_obs_idx]
+                if np.isnan(diffs).any():
+                    gap_mean[ci, gi] = math.nan
+                    gap_ci95_lo[ci, gi] = math.nan
+                    gap_ci95_hi[ci, gi] = math.nan
+                    gap_p_tost[ci, gi] = 1.0
+                    gap_p_subst[ci, gi] = 1.0
+                    gap_outcome_raw[ci, gi] = "inconclusive"
+                else:
+                    tost = tost_equivalence(
+                        diffs,
+                        sesoi=sesoi,
+                        n_resamples=n_tost_boot,
+                        method="bootstrap",
+                        rng=rng_tost,
+                    )
+                    gap_mean[ci, gi] = tost.mean_diff
+                    gap_ci95_lo[ci, gi] = tost.ci95_low
+                    gap_ci95_hi[ci, gi] = tost.ci95_high
+                    gap_p_tost[ci, gi] = tost.p_tost
+                    gap_p_subst[ci, gi] = _bootstrap_substantial_pvalue(
+                        diffs, sesoi, n_resamples=n_tost_boot, rng=rng_tost
+                    )
+                    gap_outcome_raw[ci, gi] = tost.outcome
+
+        gap_p_holm = np.column_stack(
+            [holm_correction(gap_p_tost[:, 0]), holm_correction(gap_p_tost[:, 1])]
+        )
+        gap_p_subst_holm = np.column_stack(
+            [holm_correction(gap_p_subst[:, 0]), holm_correction(gap_p_subst[:, 1])]
+        )
+        gap_outcome = np.empty((n_cond, 2), dtype=object)
+        for gi in range(2):
+            for ci in range(n_cond):
+                if gap_p_holm[ci, gi] < 0.05:
+                    gap_outcome[ci, gi] = "negligible"
+                elif gap_p_subst_holm[ci, gi] < 0.05:
+                    gap_outcome[ci, gi] = "substantial"
+                else:
+                    gap_outcome[ci, gi] = "inconclusive"
+
+        # Inline PC4 optimality check: learned causal observers must not significantly beat O2.
+        t_crit = float(scipy.stats.t.ppf(0.975, df=max(1, n_seed - 1)))
+        pc4_exceed = 0
+        pc4_max_raw = -math.inf
+        pc4_max_lo95 = -math.inf
+        for fam_obs_idx in (1, 2):
+            for ci in range(n_cond):
+                diff_ex = p_d[ci, fam_obs_idx] - p_d[ci, 0]
+                finite = diff_ex[np.isfinite(diff_ex)]
+                if finite.size < 2:
+                    continue
+                m_ex = float(np.mean(finite))
+                se_ex = float(np.std(finite, ddof=1) / math.sqrt(finite.size))
+                lo95_ex = m_ex - t_crit * se_ex
+                pc4_max_raw = max(pc4_max_raw, m_ex)
+                pc4_max_lo95 = max(pc4_max_lo95, lo95_ex)
+                if lo95_ex > 0.0:
+                    pc4_exceed += 1
+        pc4_summary = {
+            "passed": bool(pc4_exceed == 0),
+            "n_significant_exceed_o2": pc4_exceed,
+            "max_raw_excess": 0.0 if pc4_max_raw == -math.inf else pc4_max_raw,
+            "max_lower95_excess": 0.0 if pc4_max_lo95 == -math.inf else pc4_max_lo95,
+        }
+
+        lsnn_delays = delay_arrays["delays_ms_rounded"]
+        n_chan, n_branch = lsnn_delays.shape
+        ds = xr.Dataset(
+            data_vars={
+                "p_d": (("condition", "observer", "seed"), p_d),
+                "far_achieved": (("condition", "observer", "seed"), far_ach),
+                "latency_median_s": (("condition", "observer", "seed"), lat_med),
+                "auc_binwise": (("condition", "observer", "seed"), auc_bin),
+                "threshold_calibrated": (("condition", "observer"), thresh_cal),
+                "p_d_agnostic": (("condition", "learned_observer", "seed"), p_d_agn),
+                "far_agnostic": (("condition", "learned_observer", "seed"), far_agn),
+                "threshold_agnostic": (("learned_observer",), agn_thresholds),
+                "gap_mean": (("condition", "gap"), gap_mean),
+                "gap_ci95_low": (("condition", "gap"), gap_ci95_lo),
+                "gap_ci95_high": (("condition", "gap"), gap_ci95_hi),
+                "gap_p_tost": (("condition", "gap"), gap_p_tost),
+                "gap_p_tost_holm": (("condition", "gap"), gap_p_holm),
+                "gap_p_subst": (("condition", "gap"), gap_p_subst),
+                "gap_p_subst_holm": (("condition", "gap"), gap_p_subst_holm),
+                "gap_outcome": (("condition", "gap"), gap_outcome),
+                "gap_outcome_unadjusted": (("condition", "gap"), gap_outcome_raw),
+                "lsnn_delays_ms": (("channel", "branch"), lsnn_delays),
+                "lsnn_delays_continuous_ms": (
+                    ("channel", "branch"),
+                    delay_arrays["delays_ms_continuous"],
+                ),
+                "lsnn_init_delays_ms": (("channel", "branch"), delay_arrays["init_delays_ms"]),
+                "lsnn_delay_shift_ms": (("channel", "branch"), delay_arrays["delay_shift_ms"]),
+                "lsnn_branch_weight_l2": (("channel", "branch"), delay_arrays["branch_weight_l2"]),
+                "lsnn_branch_weight_signed": (
+                    ("channel", "branch"),
+                    delay_arrays["branch_weight_signed"],
+                ),
+                **_condition_coord_vars(real_conds),
+            },
+            coords={
+                "condition": np.array([c.name for c in real_conds], dtype=object),
+                "observer": np.array(obs_eval_names, dtype=object),
+                "learned_observer": np.array(list(families), dtype=object),
+                "gap": np.array(gap_names, dtype=object),
+                "seed": np.array(eval_seeds, dtype=np.int64),
+                "channel": np.arange(n_chan, dtype=np.int64),
+                "branch": np.arange(n_branch, dtype=np.int64),
+            },
+            attrs={
+                "experiment": "E5_learned_observers",
+                "role": train_cfg.role,
+                "alarm_mode": ev_cfg.alarm_mode,
+                "in_channels": in_channels,
+                "sesoi_pd": sesoi,
+                "pc4_passed": pc4_summary["passed"],
+            },
+        )
+
+        if report_json_path is not None:
+            agn_report: dict[str, Any] = {}
+            for fi, fam in enumerate(families):
+                f_vals = far_agn[:, fi, :]
+                f_fin = f_vals[np.isfinite(f_vals)]
+                agn_report[fam] = {
+                    "threshold_agnostic": float(agn_thresholds[fi]),
+                    "p_d_agnostic_mean": float(np.nanmean(p_d_agn[:, fi, :])),
+                    "far_agnostic_mean": float(np.mean(f_fin)) if f_fin.size else math.nan,
+                    "far_agnostic_median": float(np.median(f_fin)) if f_fin.size else math.nan,
+                    "far_agnostic_p90": (
+                        float(np.quantile(f_fin, 0.90)) if f_fin.size else math.nan
+                    ),
+                    "far_agnostic_max": float(np.max(f_fin)) if f_fin.size else math.nan,
+                }
+            e5_report = {
+                "phase": grid_cfg.phase,
+                "role": train_cfg.role,
+                "alarm_mode": ev_cfg.alarm_mode,
+                "in_channels": in_channels,
+                "n_realistic_conditions": n_cond,
+                "training": train_reports,
+                "delay_inspection": delay_report,
+                "eval_means": {
+                    o: float(np.nanmean(p_d[:, oi, :])) for oi, o in enumerate(obs_eval_names)
+                },
+                "condition_agnostic": agn_report,
+                "pc4": pc4_summary,
+                "gaps": {
+                    gname: {
+                        "mean_gap": float(np.nanmean(gap_mean[:, gi])),
+                        "n_negligible_holm": int(np.sum(gap_outcome[:, gi] == "negligible")),
+                        "n_substantial_holm": int(np.sum(gap_outcome[:, gi] == "substantial")),
+                        "n_inconclusive_holm": int(np.sum(gap_outcome[:, gi] == "inconclusive")),
+                        "n_negligible_raw": int(np.sum(gap_outcome_raw[:, gi] == "negligible")),
+                    }
+                    for gi, gname in enumerate(gap_names)
+                },
+            }
+            report_json_path.parent.mkdir(parents=True, exist_ok=True)
+            report_json_path.write_text(json.dumps(e5_report, indent=2), encoding="utf-8")
+
+        return save_results_zarr(
+            ds,
+            output_path,
+            phase=grid_cfg.phase,
+            config_hash=_provenance_hash(grid_cfg, obs_cfg, "e5_learned"),
+        )
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run readsync experiment blocks and aggregation.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -3253,13 +3708,25 @@ def main() -> None:
     p_block.add_argument(
         "--block",
         required=True,
-        choices=["e1_theory", "e2_readability", "e3_confound_lags", "e4_circuits", "e6_robustness"],
+        choices=[
+            "e1_theory",
+            "e2_readability",
+            "e3_confound_lags",
+            "e4_circuits",
+            "e5_learned",
+            "e6_robustness",
+        ],
     )
     p_block.add_argument("--grid-config", type=Path, required=True)
     p_block.add_argument("--observers-config", type=Path, required=True)
     p_block.add_argument("--output", type=Path, required=True)
     p_block.add_argument("--workers", type=int, default=max(1, min(4, os.cpu_count() or 1)))
     p_block.add_argument("--allow-unfrozen", action="store_true")
+    p_block.add_argument("--e2-zarr", type=Path, default=None)
+    p_block.add_argument("--report-json", type=Path, default=None)
+    p_block.add_argument("--checkpoint-dir", type=Path, default=None)
+    p_block.add_argument("--device", type=str, default="auto")
+    p_block.add_argument("--max-epochs", type=int, default=None)
 
     p_agg = sub.add_parser("aggregate", help="Aggregate blocks, power analysis, and benchmarks.")
     p_agg.add_argument("--grid-config", type=Path, required=True)
@@ -3298,6 +3765,19 @@ def main() -> None:
                 grid_cfg, obs_cfg, args.output, workers=args.workers,
                 allow_unfrozen=args.allow_unfrozen,
             )
+        elif args.block == "e5_learned":
+            run_e5_learned(
+                grid_cfg,
+                obs_cfg,
+                args.output,
+                e2_path=args.e2_zarr,
+                report_json_path=args.report_json,
+                checkpoint_dir=args.checkpoint_dir,
+                device=args.device,
+                workers=args.workers,
+                max_epochs=args.max_epochs,
+                allow_unfrozen=args.allow_unfrozen,
+            )
         elif args.block == "e6_robustness":
             run_e6_robustness(
                 grid_cfg, obs_cfg, args.output, workers=args.workers,
@@ -3330,6 +3810,7 @@ __all__ = [
     "run_e2_readability",
     "run_e3_confound_and_lags",
     "run_e4_circuits",
+    "run_e5_learned",
     "run_e6_robustness",
 ]
 
