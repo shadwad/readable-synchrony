@@ -23,11 +23,30 @@ import torch
 import xarray as xr
 from scipy.stats import ks_2samp, wasserstein_distance
 
-from readsync.hmm import FittedHMMResult, HMMParams, fit_hmm_ml
+from readsync.circuits import CSCircuit
+from readsync.generate import generate_batch
+from readsync.hmm import FittedHMMResult, HMMParams, O2Observer, fit_hmm_ml
 from readsync.io import load_results_zarr, save_results_zarr
-from readsync.seeds import make_rngs
-from readsync.types import RealDataConfig, SpikeBatch, load_realdata_config
-from readsync.uea import UEAMethod, _bin_spike_batch, _compute_window_grid, run_pairs_uea
+from readsync.metrics import bootstrap_ci, calibrate_threshold, evaluate_scores, extract_alarms
+from readsync.seeds import Phase, make_rngs
+from readsync.types import (
+    Condition,
+    EvaluationConfig,
+    GenParams,
+    ObserversConfig,
+    RealDataConfig,
+    SpikeBatch,
+    load_grid_config,
+    load_observers_config,
+    load_realdata_config,
+)
+from readsync.uea import (
+    UEAMethod,
+    _bin_spike_batch,
+    _compute_window_grid,
+    run_pairs_uea,
+    run_uea,
+)
 
 KNOWN_SHA256: Mapping[str, str] = MappingProxyType(
     {
@@ -1990,6 +2009,843 @@ def summarize_part_a_results(ds: xr.Dataset) -> dict[str, Any]:
     }
 
 
+def compute_ue_readable_fraction(
+    alarms: torch.Tensor | np.ndarray,
+    ue_mask: np.ndarray,
+    *,
+    dt: float,
+    bin_width_s: float,
+    latency_budget_s: float,
+    pre_window_s: float = 0.0,
+) -> tuple[int, int, float]:
+    """Count UEs followed by an alarm inside ``[-pre_window_s, latency_budget_s]``.
+
+    Defaults to strictly causal matching (``pre_window_s = 0.0``) so alarms before
+    a Unitary Event cannot receive credit.
+    """
+    if pre_window_s < 0.0 or latency_budget_s < 0.0:
+        raise ValueError(
+            f"pre_window_s ({pre_window_s}) and latency_budget_s ({latency_budget_s}) must be >= 0"
+        )
+    al_arr = (
+        alarms.detach().cpu().numpy() if isinstance(alarms, torch.Tensor) else np.asarray(alarms)
+    )
+    al_bool = np.asarray(al_arr, dtype=np.bool_)
+    ue_bool = np.asarray(ue_mask, dtype=np.bool_)
+    if al_bool.ndim != 2 or ue_bool.ndim != 2:
+        raise ValueError(
+            f"Expected 2D alarms and ue_mask, got {al_bool.shape} and {ue_bool.shape}"
+        )
+    if al_bool.shape[0] != ue_bool.shape[0]:
+        raise ValueError(
+            f"Trial count mismatch: alarms ({al_bool.shape[0]}) != ue_mask ({ue_bool.shape[0]})"
+        )
+
+    pre_steps = round(pre_window_s / dt)
+    lat_steps = round(latency_budget_s / dt)
+    bin_factor = max(1, round(bin_width_s / dt))
+    n_steps = al_bool.shape[1]
+
+    n_ues = 0
+    n_hits = 0
+    for r in range(al_bool.shape[0]):
+        ue_bins = np.flatnonzero(ue_bool[r])
+        if ue_bins.size == 0:
+            continue
+        ue_steps = np.minimum(n_steps - 1, ue_bins * bin_factor + (bin_factor // 2))
+        n_ues += int(ue_steps.size)
+        al_steps = np.flatnonzero(al_bool[r])
+        if al_steps.size == 0:
+            continue
+        for t_ue in ue_steps:
+            lo = t_ue - pre_steps
+            hi = t_ue + lat_steps
+            pos = int(np.searchsorted(al_steps, lo, side="left"))
+            if pos < al_steps.size and al_steps[pos] <= hi:
+                n_hits += 1
+    frac = float(n_hits / n_ues) if n_ues > 0 else float("nan")
+    return n_ues, n_hits, frac
+
+
+def _max_feasible_nu_for_gain(
+    lam_min: float,
+    cv_g: float,
+    phi: float,
+    gain_state_probs: tuple[float, float],
+    *,
+    safety: float = 0.85,
+) -> float:
+    p1, p2 = gain_state_probs
+    g1 = 1.0 - cv_g * math.sqrt(p2 / p1)
+    if g1 <= 0.0 or lam_min <= 0.0:
+        return 0.0
+    return safety * g1 * lam_min / max(0.05, phi)
+
+
+def estimate_minimal_readable_assembly_size(
+    base_params: GenParams,
+    eval_cfg: EvaluationConfig,
+    *,
+    phase: Phase = "confirmatory",
+    n_values: Sequence[int] = (2, 3, 5, 10, 20, 30, 50),
+    n_seeds: int = 8,
+    duration_s: float = 30.0,
+    onset_rate_hz: float = 0.5,
+    target_pd: float | None = None,
+    seed_offset: int = 100101,
+) -> dict[str, Any]:
+    """Exploratory simulation estimating minimal N reaching ``P_D >= target_pd``."""
+    eff_target_pd = (
+        float(target_pd)
+        if target_pd is not None
+        else float(
+            eval_cfg.unreadable_pd_threshold
+            if eval_cfg.unreadable_pd_threshold is not None
+            else 0.5
+        )
+    )
+    lam_ref = float(np.mean(base_params.lambda_bar_tuple))
+    dt = base_params.dt
+    nu_cap = _max_feasible_nu_for_gain(
+        lam_ref, base_params.cv_g, base_params.phi, base_params.gain_state_probs
+    )
+    nu_use = min(base_params.nu, nu_cap) if nu_cap > 0.0 else 0.0
+    cv_use = base_params.cv_g if nu_cap > 0.0 else 0.0
+
+    rows: list[dict[str, Any]] = []
+    n_min_readable: int | None = None
+    for n_val in n_values:
+        p_n = GenParams(
+            n_neurons=int(n_val),
+            phi=base_params.phi,
+            nu=nu_use,
+            lambda_bar=lam_ref,
+            cv_g=cv_use,
+            tau_g=base_params.tau_g,
+            tau_s=base_params.tau_s,
+            dt=dt,
+            rate_compensation=True,
+            gain_state_probs=base_params.gain_state_probs,
+        )
+        cond = Condition(
+            name=f"e7_extrap_N{n_val}_phi{base_params.phi:g}",
+            regime="ongoing",
+            gen_params=p_n,
+            duration_s=duration_s,
+            n_trials=1,
+            onset_rate_hz=onset_rate_hz,
+        )
+        obs = O2Observer.from_condition(cond)
+        cal_batches: list[torch.Tensor] = []
+        cal_truths = []
+        ev_batches: list[torch.Tensor] = []
+        ev_truths = []
+        for si in range(n_seeds):
+            cb, ct = generate_batch(
+                cond, make_rngs(phase, cond.condition_hash(), seed_offset + si, stream="cal")
+            )
+            eb, et = generate_batch(
+                cond, make_rngs(phase, cond.condition_hash(), seed_offset + 100 + si, stream="eval")
+            )
+            cal_batches.append(cb.x)
+            cal_truths.append(ct)
+            ev_batches.append(eb.x)
+            ev_truths.append(et)
+
+        sc_cal = obs.score(SpikeBatch(x=torch.cat(cal_batches, dim=0), dt=dt))
+        cal_s = torch.cat([tr.S for tr in cal_truths], dim=0)
+        cal = calibrate_threshold(
+            sc_cal,
+            cal_s,
+            dt=dt,
+            target_far_hz=eval_cfg.target_far_hz,
+            refractory_s=eval_cfg.refractory_s,
+            latency_budget_s=eval_cfg.latency_budget_s,
+            pre_window_s=eval_cfg.pre_window_s,
+            alarm_mode=eval_cfg.alarm_mode,
+            include_initial_episode=False,
+        )
+        sc_ev = obs.score(SpikeBatch(x=torch.cat(ev_batches, dim=0), dt=dt))
+        seed_pds: list[float] = []
+        for si in range(n_seeds):
+            m_ev = evaluate_scores(
+                sc_ev[si : si + 1],
+                ev_truths[si],
+                cal.threshold,
+                dt=dt,
+                refractory_s=eval_cfg.refractory_s,
+                latency_budget_s=eval_cfg.latency_budget_s,
+                pre_window_s=eval_cfg.pre_window_s,
+                alarm_mode=eval_cfg.alarm_mode,
+                include_initial_episode=False,
+            )
+            if math.isfinite(m_ev.p_d):
+                seed_pds.append(m_ev.p_d)
+
+        mean_pd = float(np.mean(seed_pds)) if seed_pds else float("nan")
+        if len(seed_pds) >= 2 and float(np.std(seed_pds)) > 0.0:
+            boot_rng = make_rngs(
+                phase, cond.condition_hash(), seed_offset + int(n_val), stream="extrap_boot"
+            ).numpy_rng
+            ci = bootstrap_ci(
+                np.asarray(seed_pds, dtype=np.float64),
+                confidence=0.95,
+                n_resamples=2000,
+                rng=boot_rng,
+            )
+            ci_lo, ci_hi = float(ci.ci_low), float(ci.ci_high)
+        else:
+            ci_lo, ci_hi = mean_pd, mean_pd
+
+        rows.append(
+            {
+                "n_neurons": int(n_val),
+                "o2_pd_mean": mean_pd,
+                "o2_pd_ci95_low": ci_lo,
+                "o2_pd_ci95_high": ci_hi,
+            }
+        )
+        if n_min_readable is None and math.isfinite(mean_pd) and mean_pd >= eff_target_pd:
+            n_min_readable = int(n_val)
+
+    return {
+        "exploratory": True,
+        "target_pd": eff_target_pd,
+        "n_min_readable": n_min_readable,
+        "curve": rows,
+        "anchor_params": {
+            "lambda_hz": lam_ref,
+            "cv_g": float(cv_use),
+            "tau_g_ms": float(base_params.tau_g * 1000.0),
+            "tau_s_ms": float(base_params.tau_s * 1000.0),
+            "nu_hz": float(nu_use),
+            "phi": float(base_params.phi),
+        },
+    }
+
+
+def _bootstrap_ci_dict(
+    values: np.ndarray, *, rng: np.random.Generator
+) -> dict[str, float]:
+    finite = np.asarray(values, dtype=np.float64)
+    finite = finite[np.isfinite(finite)]
+    if finite.size == 0:
+        return {"n": 0, "mean": float("nan"), "ci95_low": float("nan"), "ci95_high": float("nan")}
+    if finite.size == 1 or float(np.std(finite)) == 0.0:
+        v = float(finite[0])
+        return {"n": int(finite.size), "mean": v, "ci95_low": v, "ci95_high": v}
+    ci = bootstrap_ci(finite, confidence=0.95, n_resamples=2000, rng=rng)
+    return {
+        "n": int(finite.size),
+        "mean": float(ci.estimate),
+        "ci95_low": float(ci.ci_low),
+        "ci95_high": float(ci.ci_high),
+    }
+
+
+def _ue_weighted_cluster_bootstrap(
+    hits: np.ndarray,
+    n_ues: np.ndarray,
+    *,
+    rng: np.random.Generator,
+    n_resamples: int = 2000,
+) -> dict[str, float]:
+    """Pair-cluster bootstrap CI for UE-weighted pooled readable fraction."""
+    mask = (n_ues > 0) & np.isfinite(hits)
+    h = np.asarray(hits[mask], dtype=np.float64)
+    n = np.asarray(n_ues[mask], dtype=np.float64)
+    tot_n = float(np.sum(n))
+    if h.size == 0 or tot_n <= 0.0:
+        return {
+            "n_pairs": 0,
+            "n_ues": 0,
+            "pooled_fraction": float("nan"),
+            "ci95_low": float("nan"),
+            "ci95_high": float("nan"),
+        }
+    est = float(np.sum(h) / tot_n)
+    if h.size == 1:
+        return {
+            "n_pairs": 1,
+            "n_ues": int(tot_n),
+            "pooled_fraction": est,
+            "ci95_low": est,
+            "ci95_high": est,
+        }
+    idx = rng.integers(0, h.size, size=(n_resamples, h.size))
+    boot = np.sum(h[idx], axis=1) / np.maximum(1.0, np.sum(n[idx], axis=1))
+    lo, hi = np.quantile(boot, [0.025, 0.975])
+    return {
+        "n_pairs": int(h.size),
+        "n_ues": int(tot_n),
+        "pooled_fraction": est,
+        "ci95_low": float(lo),
+        "ci95_high": float(hi),
+    }
+
+
+def run_part_b_validation(
+    extracted: ExtractedSession,
+    cfg: RealDataConfig,
+    *,
+    observers_cfg: ObserversConfig,
+    eval_cfg: EvaluationConfig,
+    output_path: str | Path | None = None,
+    allow_part_b: bool = False,
+    max_eval_pairs: int | None = None,
+    extrap_n_values: Sequence[int] = (2, 3, 5, 10, 20, 30, 50),
+    extrap_n_seeds: int = 8,
+    extrap_duration_s: float = 30.0,
+) -> xr.Dataset:
+    """Run lock-guarded Part B E7 readable-fraction validation and assembly extrapolation.
+
+    Enforces:
+    - ``extracted.session_id in cfg.splits.part_b_sessions`` and unlocked Part B guard;
+    - interleaved even/odd trial split (zero drift confound, disjoint train/test trials);
+    - leak-free pair selection using training-half UEA only (uniform random sample among
+      training-significant pairs when capped);
+    - strictly disjoint dither-surrogate calibration and held-out chance pools using
+      all configured ``cfg.surrogates.n_surrogates``;
+    - strictly causal UE hit matching (``pre_window_s = 0.0``) and ``eval_cfg.alarm_mode``;
+    - confirmatory-phase seeding (``cfg.analysis.part_b_seed_phase``).
+    """
+    if extracted.session_id not in cfg.splits.part_b_sessions:
+        raise ValueError(
+            f"run_part_b_validation requires a Part B session in {cfg.splits.part_b_sessions}, "
+            f"got {extracted.session_id!r}"
+        )
+    cfg.assert_session_allowed(extracted.session_id, allow_part_b=allow_part_b)
+
+    an = cfg.analysis
+    b_phase: Phase = an.part_b_seed_phase
+    b_seed = int(an.part_b_seed)
+    strata = list(extracted.batches_by_stratum.keys())
+    n_pairs = int(extracted.valid_pairs.shape[0])
+    if n_pairs == 0 or not strata:
+        raise ValueError("ExtractedSession must contain at least one stratum and valid pair")
+
+    # 1. Exact UEA on all valid cross-electrode pairs across strata (full trials, for reporting).
+    uea_methods: tuple[UEAMethod, ...] = tuple(an.uea_methods)  # type: ignore[assignment]
+    primary_method: UEAMethod = (
+        "analytic_trial_by_trial"
+        if "analytic_trial_by_trial" in uea_methods
+        else uea_methods[0]
+    )
+    bw_eval = (
+        0.001
+        if any(math.isclose(w, 0.001, abs_tol=1e-6) for w in an.uea_bin_widths_s)
+        else float(an.uea_bin_widths_s[0])
+    )
+    uea_arrays = run_all_valid_pairs_uea(
+        extracted,
+        methods=uea_methods,
+        bin_widths_s=an.uea_bin_widths_s,
+        window_s=an.uea_window_s,
+        step_s=an.uea_step_s,
+        alpha=an.uea_alpha,
+    )
+
+    # 2. Leak-free pair selection strictly from interleaved training-half trials (0::2).
+    tr_sig_candidates: list[tuple[int, int]] = []
+    tr_fallback_ranked: list[tuple[float, int, int]] = []
+    for s_idx, stratum in enumerate(strata):
+        full_batch = extracted.batches_by_stratum[stratum]
+        if full_batch.n_trials < 4:
+            continue
+        tr_all = SpikeBatch(x=full_batch.x[0::2], dt=full_batch.dt, t0=full_batch.t0)
+        res_tr = run_pairs_uea(
+            tr_all,
+            extracted.valid_pairs,
+            method=primary_method,
+            bin_width_s=bw_eval,
+            window_s=an.uea_window_s,
+            step_s=an.uea_step_s,
+            alpha=an.uea_alpha,
+        )
+        max_js_arr = np.max(res_tr.joint_surprise, axis=1)
+        any_sig_arr = np.any(res_tr.significant_windows, axis=1)
+        for p_idx in range(n_pairs):
+            js = float(max_js_arr[p_idx])
+            tr_fallback_ranked.append((js, s_idx, p_idx))
+            if bool(any_sig_arr[p_idx]):
+                tr_sig_candidates.append((s_idx, p_idx))
+
+    if not tr_fallback_ranked:
+        raise ValueError("No stratum has at least 4 trials for interleaved train/test split")
+
+    cap = an.hmm_n_top_uea_pairs if max_eval_pairs is None else int(max_eval_pairs)
+    cap = max(1, cap)
+    sel_rng = make_rngs(b_phase, cfg.config_hash(), b_seed, stream="partb_pair_select").numpy_rng
+    if tr_sig_candidates:
+        if len(tr_sig_candidates) <= cap:
+            eval_list = list(tr_sig_candidates)
+        else:
+            pick = sel_rng.choice(len(tr_sig_candidates), size=cap, replace=False)
+            eval_list = [tr_sig_candidates[int(i)] for i in sorted(pick)]
+    else:
+        tr_fallback_ranked.sort(key=lambda item: (-item[0], item[1], item[2]))
+        eval_list = [(s_i, p_i) for _, s_i, p_i in tr_fallback_ranked[:cap]]
+
+    n_eval_pairs = len(eval_list)
+    pair_stratum = np.empty(n_eval_pairs, dtype=object)
+    pair_u0 = np.empty(n_eval_pairs, dtype=np.int64)
+    pair_u1 = np.empty(n_eval_pairs, dtype=np.int64)
+    o2_real_frac = np.full(n_eval_pairs, np.nan, dtype=np.float64)
+    o2_dither_frac = np.full(n_eval_pairs, np.nan, dtype=np.float64)
+    o2_real_hits = np.zeros(n_eval_pairs, dtype=np.int64)
+    o2_dither_hits_mean = np.full(n_eval_pairs, np.nan, dtype=np.float64)
+    o2_far_chance = np.full(n_eval_pairs, np.nan, dtype=np.float64)
+    cs_real_frac = np.full(n_eval_pairs, np.nan, dtype=np.float64)
+    cs_dither_frac = np.full(n_eval_pairs, np.nan, dtype=np.float64)
+    cs_real_hits = np.zeros(n_eval_pairs, dtype=np.int64)
+    cs_dither_hits_mean = np.full(n_eval_pairs, np.nan, dtype=np.float64)
+    cs_far_chance = np.full(n_eval_pairs, np.nan, dtype=np.float64)
+    n_ues_held = np.zeros(n_eval_pairs, dtype=np.int64)
+    fit_cv_g = np.empty(n_eval_pairs, dtype=np.float64)
+    fit_tau_g_ms = np.empty(n_eval_pairs, dtype=np.float64)
+    fit_tau_s_ms = np.empty(n_eval_pairs, dtype=np.float64)
+    fit_nu_hz = np.empty(n_eval_pairs, dtype=np.float64)
+    fit_lam_hz = np.empty(n_eval_pairs, dtype=np.float64)
+    fit_delta_ll = np.empty(n_eval_pairs, dtype=np.float64)
+
+    # Split full configured surrogates into strictly disjoint calibration and chance pools.
+    n_surr_total = max(2, int(cfg.surrogates.n_surrogates))
+    n_surr_cal = max(1, n_surr_total // 2)
+    n_surr_chance = max(1, n_surr_total - n_surr_cal)
+    hmm_restarts = max(1, min(an.hmm_n_restarts, observers_cfg.fitted_n_restarts))
+
+    for k, (s_idx, p_idx) in enumerate(eval_list):
+        stratum = strata[s_idx]
+        full_batch = extracted.batches_by_stratum[stratum]
+        u0 = int(extracted.valid_pairs[p_idx, 0])
+        u1 = int(extracted.valid_pairs[p_idx, 1])
+        pair_stratum[k] = stratum
+        pair_u0[k] = u0
+        pair_u1[k] = u1
+
+        pair_x = full_batch.x[:, [u0, u1], :]
+        # Interleaved even/odd split eliminates chronological drift between train and test.
+        tr_b = SpikeBatch(x=pair_x[0::2], dt=full_batch.dt, t0=full_batch.t0)
+        te_b = SpikeBatch(x=pair_x[1::2], dt=full_batch.dt, t0=full_batch.t0)
+
+        ue_te = run_uea(
+            te_b,
+            method=primary_method,
+            bin_width_s=bw_eval,
+            window_s=an.uea_window_s,
+            step_s=an.uea_step_s,
+            alpha=an.uea_alpha,
+        )
+
+        # Fit O2f strictly on training trials with null-HMM warm start.
+        fit_rng_null = make_rngs(
+            b_phase, cfg.config_hash(), b_seed, stream=f"partb_fit_null:{k}"
+        ).numpy_rng
+        null_fit = fit_hmm_ml(
+            tr_b,
+            n_restarts=hmm_restarts,
+            max_iter=an.hmm_max_iter,
+            rate_compensation=True,
+            include_synchrony=False,
+            rng=fit_rng_null,
+        )
+        fit_rng_full = make_rngs(
+            b_phase, cfg.config_hash(), b_seed, stream=f"partb_fit_full:{k}"
+        ).numpy_rng
+        full_fit = fit_hmm_ml(
+            tr_b,
+            n_restarts=hmm_restarts,
+            max_iter=an.hmm_max_iter,
+            rate_compensation=True,
+            include_synchrony=True,
+            fix_phi=1.0,
+            init_gain_params=null_fit.params,
+            rng=fit_rng_full,
+        )
+        fsum = extract_hmm_summary(full_fit)
+        fit_cv_g[k] = fsum["cv_g"]
+        fit_tau_g_ms[k] = fsum["tau_g_ms"]
+        fit_tau_s_ms[k] = fsum["tau_s_ms"]
+        fit_nu_hz[k] = fsum["nu_hz"]
+        fit_lam_hz[k] = fsum["lambda_mean_hz"]
+        fit_delta_ll[k] = float(full_fit.log_likelihood - null_fit.log_likelihood)
+
+        o2_obs = O2Observer(full_fit.params)
+
+        # C-S uses frozen observers.yaml hyperparameters and g1-feasible training mean rates.
+        tr_rates = (tr_b.x.to(dtype=torch.float64).mean(dim=(0, 2)) / tr_b.dt).cpu().numpy()
+        r0 = max(0.5, float(tr_rates[0]))
+        r1 = max(0.5, float(tr_rates[1]))
+        cs_cv_g = 0.22
+        nu_cs_cap = _max_feasible_nu_for_gain(min(r0, r1), cs_cv_g, 1.0, (0.8, 0.2))
+        nu_cs = min(3.0, nu_cs_cap)
+        p_cs = GenParams(
+            n_neurons=2,
+            phi=1.0,
+            nu=nu_cs,
+            lambda_bar=(r0, r1),
+            cv_g=cs_cv_g,
+            tau_g=0.400,
+            tau_s=0.100,
+            dt=tr_b.dt,
+            rate_compensation=True,
+            gain_state_probs=(0.8, 0.2),
+        )
+        cs_obs = CSCircuit(
+            p_cs,
+            mode="rate",
+            parameterization="derived",
+            tau_eps_s=observers_cfg.circuits.cs_tau_eps_s,
+            delay_step_s=observers_cfg.circuits.cs_delay_step_s,
+            n_null_copies=observers_cfg.circuits.cs_n_null_copies,
+            stagger_groups=observers_cfg.circuits.cs_stagger_groups,  # type: ignore[arg-type]
+            target_far_hz=eval_cfg.target_far_hz,
+            refractory_s=eval_cfg.refractory_s,
+        )
+
+        # Strictly disjoint dither-surrogate calibration and held-out chance pools.
+        cal_surr_rng = make_rngs(
+            b_phase, cfg.config_hash(), b_seed, stream=f"partb_dither_cal:{k}"
+        ).numpy_rng
+        cal_surrs = generate_dither_surrogates(
+            te_b,
+            half_width_s=cfg.surrogates.dither_half_width_s,
+            n_surrogates=n_surr_cal,
+            rng=cal_surr_rng,
+        )
+        cal_stack = SpikeBatch(
+            x=torch.cat([sb.x for sb in cal_surrs], dim=0), dt=te_b.dt, t0=te_b.t0
+        )
+
+        chance_surr_rng = make_rngs(
+            b_phase, cfg.config_hash(), b_seed, stream=f"partb_dither_chance:{k}"
+        ).numpy_rng
+        chance_surrs = generate_dither_surrogates(
+            te_b,
+            half_width_s=cfg.surrogates.dither_half_width_s,
+            n_surrogates=n_surr_chance,
+            rng=chance_surr_rng,
+        )
+        chance_stack = SpikeBatch(
+            x=torch.cat([sb.x for sb in chance_surrs], dim=0), dt=te_b.dt, t0=te_b.t0
+        )
+        chance_dur_s = float(chance_stack.n_trials * chance_stack.n_steps * te_b.dt)
+
+        for obs_obj, real_arr, dit_arr, hits_arr, dit_hits_arr, far_arr in (
+            (
+                o2_obs,
+                o2_real_frac,
+                o2_dither_frac,
+                o2_real_hits,
+                o2_dither_hits_mean,
+                o2_far_chance,
+            ),
+            (
+                cs_obs,
+                cs_real_frac,
+                cs_dither_frac,
+                cs_real_hits,
+                cs_dither_hits_mean,
+                cs_far_chance,
+            ),
+        ):
+            sc_cal = obs_obj.score(cal_stack)
+            cal = calibrate_threshold(
+                sc_cal,
+                None,
+                dt=te_b.dt,
+                target_far_hz=eval_cfg.target_far_hz,
+                refractory_s=eval_cfg.refractory_s,
+                latency_budget_s=eval_cfg.latency_budget_s,
+                pre_window_s=0.0,
+                alarm_mode=eval_cfg.alarm_mode,
+            )
+            al_real = extract_alarms(
+                obs_obj.score(te_b),
+                cal.threshold,
+                dt=te_b.dt,
+                refractory_s=eval_cfg.refractory_s,
+                alarm_mode=eval_cfg.alarm_mode,
+            )
+            n_ue, n_h_real, frac_r = compute_ue_readable_fraction(
+                al_real,
+                ue_te.ue_mask,
+                dt=te_b.dt,
+                bin_width_s=bw_eval,
+                latency_budget_s=eval_cfg.latency_budget_s,
+                pre_window_s=0.0,
+            )
+            n_ues_held[k] = n_ue
+            hits_arr[k] = n_h_real
+            real_arr[k] = frac_r
+
+            # Independent held-out chance evaluation across all n_surr_chance surrogates.
+            al_chance = extract_alarms(
+                obs_obj.score(chance_stack),
+                cal.threshold,
+                dt=te_b.dt,
+                refractory_s=eval_cfg.refractory_s,
+                alarm_mode=eval_cfg.alarm_mode,
+            )
+            far_arr[k] = float(al_chance.sum().item()) / max(1e-9, chance_dur_s)
+
+            surr_fracs: list[float] = []
+            surr_hits: list[float] = []
+            n_te_tr = te_b.n_trials
+            for si in range(n_surr_chance):
+                sl = al_chance[si * n_te_tr : (si + 1) * n_te_tr]
+                _, nh_s, fr_s = compute_ue_readable_fraction(
+                    sl,
+                    ue_te.ue_mask,
+                    dt=te_b.dt,
+                    bin_width_s=bw_eval,
+                    latency_budget_s=eval_cfg.latency_budget_s,
+                    pre_window_s=0.0,
+                )
+                surr_hits.append(float(nh_s))
+                if math.isfinite(fr_s):
+                    surr_fracs.append(fr_s)
+            dit_hits_arr[k] = float(np.mean(surr_hits)) if surr_hits else 0.0
+            dit_arr[k] = float(np.mean(surr_fracs)) if surr_fracs else float("nan")
+
+    # 3. Exploratory assembly-size extrapolation (SIP phi=1.0 and matched-excess MIP phi=0.6).
+    dt_s = float(extracted.batches_by_stratum[strata[0]].dt)
+    delta_aic = 2.0 * fit_delta_ll - 6.0
+    sync_ident = delta_aic > 0.0
+    gain_ident = fit_cv_g >= 0.10
+
+    med_lam = float(np.nanmedian(fit_lam_hz)) if np.isfinite(fit_lam_hz).any() else 13.7
+    med_lam = max(5.0, med_lam)
+    med_cv = (
+        float(np.clip(np.nanmedian(fit_cv_g), 0.0, 0.5)) if np.isfinite(fit_cv_g).any() else 0.22
+    )
+    tg_pool = fit_tau_g_ms[gain_ident] if np.any(gain_ident) else fit_tau_g_ms
+    med_tg_s = (
+        float(np.clip(np.nanmedian(tg_pool), 20.0, 1000.0)) / 1000.0
+        if np.isfinite(tg_pool).any()
+        else 0.400
+    )
+    ts_pool = fit_tau_s_ms[sync_ident] if np.any(sync_ident) else fit_tau_s_ms
+    med_ts_s = (
+        float(np.clip(np.nanmedian(ts_pool), 10.0, 500.0)) / 1000.0
+        if np.isfinite(ts_pool).any()
+        else 0.050
+    )
+    nu_pool = fit_nu_hz[sync_ident] if np.any(sync_ident) else fit_nu_hz
+    raw_med_nu = max(0.5, float(np.nanmedian(nu_pool)) if np.isfinite(nu_pool).any() else 3.0)
+    nu_sip_cap = _max_feasible_nu_for_gain(med_lam, med_cv, 1.0, (0.8, 0.2))
+    med_nu_sip = min(raw_med_nu, nu_sip_cap) if nu_sip_cap > 0.0 else 0.5
+
+    anchor_sip = GenParams(
+        n_neurons=2,
+        phi=1.0,
+        nu=med_nu_sip,
+        lambda_bar=med_lam,
+        cv_g=med_cv,
+        tau_g=med_tg_s,
+        tau_s=med_ts_s,
+        dt=dt_s,
+        rate_compensation=True,
+    )
+    extrap_sip = estimate_minimal_readable_assembly_size(
+        anchor_sip,
+        eval_cfg,
+        phase=b_phase,
+        n_values=extrap_n_values,
+        n_seeds=extrap_n_seeds,
+        duration_s=extrap_duration_s,
+        seed_offset=b_seed,
+    )
+
+    # MIP phi=0.6 with matched pairwise excess rate (nu_MIP * phi^2 = nu_SIP), clamped to g1.
+    mip_phi = 0.6
+    nu_mip_raw = med_nu_sip / (mip_phi**2)
+    nu_mip_cap = _max_feasible_nu_for_gain(med_lam, med_cv, mip_phi, (0.8, 0.2))
+    med_nu_mip = min(nu_mip_raw, nu_mip_cap) if nu_mip_cap > 0.0 else 0.5
+    anchor_mip = GenParams(
+        n_neurons=2,
+        phi=mip_phi,
+        nu=med_nu_mip,
+        lambda_bar=med_lam,
+        cv_g=med_cv,
+        tau_g=med_tg_s,
+        tau_s=med_ts_s,
+        dt=dt_s,
+        rate_compensation=True,
+    )
+    extrap_mip = estimate_minimal_readable_assembly_size(
+        anchor_mip,
+        eval_cfg,
+        phase=b_phase,
+        n_values=extrap_n_values,
+        n_seeds=extrap_n_seeds,
+        duration_s=extrap_duration_s,
+        seed_offset=b_seed + 500,
+    )
+
+    extrap_bundle = {
+        "exploratory": True,
+        "target_pd": extrap_sip["target_pd"],
+        "n_min_readable": extrap_sip["n_min_readable"],
+        "n_min_readable_sip": extrap_sip["n_min_readable"],
+        "n_min_readable_mip": extrap_mip["n_min_readable"],
+        "curve": extrap_sip["curve"],
+        "curve_mip": extrap_mip["curve"],
+        "anchor_params": extrap_sip["anchor_params"],
+        "anchor_params_mip": extrap_mip["anchor_params"],
+    }
+
+    extrap_n = np.array([row["n_neurons"] for row in extrap_sip["curve"]], dtype=np.int64)
+    extrap_pd = np.array([row["o2_pd_mean"] for row in extrap_sip["curve"]], dtype=np.float64)
+    extrap_lo = np.array([row["o2_pd_ci95_low"] for row in extrap_sip["curve"]], dtype=np.float64)
+    extrap_hi = np.array([row["o2_pd_ci95_high"] for row in extrap_sip["curve"]], dtype=np.float64)
+    extrap_mip_pd = np.array([row["o2_pd_mean"] for row in extrap_mip["curve"]], dtype=np.float64)
+    extrap_mip_lo = np.array(
+        [row["o2_pd_ci95_low"] for row in extrap_mip["curve"]], dtype=np.float64
+    )
+    extrap_mip_hi = np.array(
+        [row["o2_pd_ci95_high"] for row in extrap_mip["curve"]], dtype=np.float64
+    )
+
+    ds = xr.Dataset(
+        data_vars={
+            **{
+                k: (("stratum", "pair", "uea_method", "bin_width_ms"), v)
+                for k, v in uea_arrays.items()
+            },
+            "eval_pair_stratum": (("eval_pair",), pair_stratum),
+            "eval_pair_u0": (("eval_pair",), pair_u0),
+            "eval_pair_u1": (("eval_pair",), pair_u1),
+            "o2f_readable_fraction": (("eval_pair",), o2_real_frac),
+            "o2f_dither_chance_fraction": (("eval_pair",), o2_dither_frac),
+            "o2f_real_hits": (("eval_pair",), o2_real_hits),
+            "o2f_dither_hits_mean": (("eval_pair",), o2_dither_hits_mean),
+            "o2f_far_chance_hz": (("eval_pair",), o2_far_chance),
+            "cs_readable_fraction": (("eval_pair",), cs_real_frac),
+            "cs_dither_chance_fraction": (("eval_pair",), cs_dither_frac),
+            "cs_real_hits": (("eval_pair",), cs_real_hits),
+            "cs_dither_hits_mean": (("eval_pair",), cs_dither_hits_mean),
+            "cs_far_chance_hz": (("eval_pair",), cs_far_chance),
+            "n_ues_heldout": (("eval_pair",), n_ues_held),
+            "hmm_fit_cv_g": (("eval_pair",), fit_cv_g),
+            "hmm_fit_tau_g_ms": (("eval_pair",), fit_tau_g_ms),
+            "hmm_fit_tau_s_ms": (("eval_pair",), fit_tau_s_ms),
+            "hmm_fit_nu_hz": (("eval_pair",), fit_nu_hz),
+            "hmm_fit_lambda_hz": (("eval_pair",), fit_lam_hz),
+            "hmm_fit_delta_ll": (("eval_pair",), fit_delta_ll),
+            "extrap_o2_pd_mean": (("extrap_n",), extrap_pd),
+            "extrap_o2_pd_ci95_low": (("extrap_n",), extrap_lo),
+            "extrap_o2_pd_ci95_high": (("extrap_n",), extrap_hi),
+            "extrap_mip_o2_pd_mean": (("extrap_n",), extrap_mip_pd),
+            "extrap_mip_o2_pd_ci95_low": (("extrap_n",), extrap_mip_lo),
+            "extrap_mip_o2_pd_ci95_high": (("extrap_n",), extrap_mip_hi),
+        },
+        coords={
+            "stratum": np.array(strata, dtype=object),
+            "pair": np.arange(n_pairs, dtype=np.int64),
+            "uea_method": np.array(list(uea_methods), dtype=object),
+            "bin_width_ms": np.array(
+                [w * 1000.0 for w in an.uea_bin_widths_s], dtype=np.float64
+            ),
+            "eval_pair": np.arange(n_eval_pairs, dtype=np.int64),
+            "extrap_n": extrap_n,
+        },
+        attrs={
+            "experiment": "realdata_partB_E7",
+            "session_id": extracted.session_id,
+            "part_b_locked_config": bool(cfg.splits.part_b_locked),
+            "seed_phase": b_phase,
+            "seed": b_seed,
+            "alarm_mode": eval_cfg.alarm_mode,
+            "n_surrogates_cal": n_surr_cal,
+            "n_surrogates_chance": n_surr_chance,
+            "unreadable_pd_threshold": float(extrap_sip["target_pd"]),
+            "exploratory_extrapolation": json.dumps(extrap_bundle, sort_keys=True),
+            "n_min_readable_exploratory": (
+                -1
+                if extrap_sip["n_min_readable"] is None
+                else int(extrap_sip["n_min_readable"])
+            ),
+            "n_min_readable_mip_exploratory": (
+                -1
+                if extrap_mip["n_min_readable"] is None
+                else int(extrap_mip["n_min_readable"])
+            ),
+        },
+    )
+    if output_path is not None:
+        out_p = save_results_zarr(
+            ds,
+            output_path,
+            phase="realdata_part_b",
+            config_hash=cfg.config_hash(),
+        )
+        return load_results_zarr(out_p)
+    return ds
+
+
+def summarize_part_b_results(ds: xr.Dataset) -> dict[str, Any]:
+    """Summarize Part B readable fraction vs dither chance, paired CIs, and extrapolation."""
+    extrap = json.loads(str(ds.attrs.get("exploratory_extrapolation", "{}")))
+    seed_phase: Phase = ds.attrs.get("seed_phase", "confirmatory")
+    seed_val = int(ds.attrs.get("seed", 100101))
+    sid = str(ds.attrs.get("session_id", "partb"))
+
+    def _rng(tag: str) -> np.random.Generator:
+        return make_rngs(seed_phase, f"partb_summary_{sid}", seed_val, stream=tag).numpy_rng
+
+    o2_r = np.asarray(ds["o2f_readable_fraction"].values, dtype=np.float64)
+    o2_d = np.asarray(ds["o2f_dither_chance_fraction"].values, dtype=np.float64)
+    cs_r = np.asarray(ds["cs_readable_fraction"].values, dtype=np.float64)
+    cs_d = np.asarray(ds["cs_dither_chance_fraction"].values, dtype=np.float64)
+    n_ues = np.asarray(ds["n_ues_heldout"].values, dtype=np.int64)
+
+    out: dict[str, Any] = {
+        "session_id": sid,
+        "n_pairs_evaluated": int(ds.sizes["eval_pair"]),
+        "n_pairs_with_ues": int(np.sum(n_ues > 0)),
+        "n_ues_heldout_total": int(np.sum(n_ues)),
+        "n_surrogates_cal": int(ds.attrs.get("n_surrogates_cal", 0)),
+        "n_surrogates_chance": int(ds.attrs.get("n_surrogates_chance", 0)),
+        "readable_fraction": {
+            "O2f_real": _bootstrap_ci_dict(o2_r, rng=_rng("o2_r")),
+            "O2f_dither_chance": _bootstrap_ci_dict(o2_d, rng=_rng("o2_d")),
+            "O2f_paired_diff": _bootstrap_ci_dict(o2_r - o2_d, rng=_rng("o2_diff")),
+            "CS_fixed_real": _bootstrap_ci_dict(cs_r, rng=_rng("cs_r")),
+            "CS_fixed_dither_chance": _bootstrap_ci_dict(cs_d, rng=_rng("cs_d")),
+            "CS_fixed_paired_diff": _bootstrap_ci_dict(cs_r - cs_d, rng=_rng("cs_diff")),
+        },
+        "fitted_pair_params": {
+            "cv_g": _quantiles(np.asarray(ds["hmm_fit_cv_g"].values, dtype=np.float64)),
+            "tau_g_ms": _quantiles(np.asarray(ds["hmm_fit_tau_g_ms"].values, dtype=np.float64)),
+            "nu_hz": _quantiles(np.asarray(ds["hmm_fit_nu_hz"].values, dtype=np.float64)),
+            "lambda_hz": _quantiles(np.asarray(ds["hmm_fit_lambda_hz"].values, dtype=np.float64)),
+        },
+        "exploratory_extrapolation": extrap,
+    }
+    if "o2f_real_hits" in ds and "cs_real_hits" in ds:
+        out["readable_fraction_ue_weighted"] = {
+            "O2f_real": _ue_weighted_cluster_bootstrap(
+                ds["o2f_real_hits"].values, n_ues, rng=_rng("o2_w_r")
+            ),
+            "O2f_dither_chance": _ue_weighted_cluster_bootstrap(
+                ds["o2f_dither_hits_mean"].values, n_ues, rng=_rng("o2_w_d")
+            ),
+            "CS_fixed_real": _ue_weighted_cluster_bootstrap(
+                ds["cs_real_hits"].values, n_ues, rng=_rng("cs_w_r")
+            ),
+            "CS_fixed_dither_chance": _ue_weighted_cluster_bootstrap(
+                ds["cs_dither_hits_mean"].values, n_ues, rng=_rng("cs_w_d")
+            ),
+        }
+    if "o2f_far_chance_hz" in ds and "cs_far_chance_hz" in ds:
+        out["heldout_dither_far_hz"] = {
+            "O2f": _quantiles(np.asarray(ds["o2f_far_chance_hz"].values, dtype=np.float64)),
+            "CS_fixed": _quantiles(np.asarray(ds["cs_far_chance_hz"].values, dtype=np.float64)),
+        }
+    return out
+
+
 def _main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Real-data pipeline CLI for readsync.")
     sub = parser.add_subparsers(dest="stage", required=True)
@@ -2016,6 +2872,19 @@ def _main(argv: list[str] | None = None) -> None:
     p_fit.add_argument("--output", type=Path, default=Path("results/realdata/partA_fit.zarr"))
     p_fit.add_argument("--summary-json", type=Path, default=None)
 
+    p_b = sub.add_parser(
+        "partb-eval", help="Run confirmatory Part B E7 readable fraction and extrapolation."
+    )
+    p_b.add_argument("--config", type=Path, default=Path("config/realdata.yaml"))
+    p_b.add_argument("--grid-config", type=Path, default=Path("config/grids/confirmatory.yaml"))
+    p_b.add_argument("--observers-config", type=Path, default=Path("config/observers.yaml"))
+    p_b.add_argument(
+        "--extracted", type=Path, default=Path("results/realdata/partB_extracted.zarr")
+    )
+    p_b.add_argument("--output", type=Path, default=Path("results/realdata/partB_eval.zarr"))
+    p_b.add_argument("--summary-json", type=Path, default=None)
+    p_b.add_argument("--allow-part-b", action="store_true")
+
     args = parser.parse_args(argv)
     cfg = load_realdata_config(args.config)
 
@@ -2041,6 +2910,25 @@ def _main(argv: list[str] | None = None) -> None:
                 json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
         print(json.dumps(summary, indent=2, sort_keys=True))
+    elif args.stage == "partb-eval":
+        grid_cfg = load_grid_config(args.grid_config)
+        obs_cfg = load_observers_config(args.observers_config)
+        extracted = load_extracted_session(args.extracted)
+        ds = run_part_b_validation(
+            extracted,
+            cfg,
+            observers_cfg=obs_cfg,
+            eval_cfg=grid_cfg.evaluation,
+            output_path=args.output,
+            allow_part_b=args.allow_part_b,
+        )
+        summary = summarize_part_b_results(ds)
+        if args.summary_json is not None:
+            args.summary_json.parent.mkdir(parents=True, exist_ok=True)
+            args.summary_json.write_text(
+                json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+        print(json.dumps(summary, indent=2, sort_keys=True))
 
 
 __all__ = [
@@ -2053,7 +2941,9 @@ __all__ = [
     "UnitRecord",
     "UnitSelectionMetrics",
     "compute_pair_ppc_summary",
+    "compute_ue_readable_fraction",
     "dither_spike_batch",
+    "estimate_minimal_readable_assembly_size",
     "evaluate_pair_ppc",
     "extract_hmm_summary",
     "extract_session_trials",
@@ -2065,10 +2955,12 @@ __all__ = [
     "parse_brochier_odml",
     "run_all_valid_pairs_uea",
     "run_part_a_calibration",
+    "run_part_b_validation",
     "save_extracted_session",
     "select_units_and_pairs",
     "simulate_from_hmm_params",
     "summarize_part_a_results",
+    "summarize_part_b_results",
 ]
 
 if __name__ == "__main__":

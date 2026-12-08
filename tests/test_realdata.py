@@ -13,11 +13,16 @@ import quantities as pq
 import torch
 
 from readsync.generate import generate_batch
+from readsync.io import load_results_zarr
 from readsync.realdata import (
+    ExclusionLog,
+    ExtractedSession,
     LoadedSession,
     TrialRecord,
     UnitRecord,
+    UnitSelectionMetrics,
     compute_pair_ppc_summary,
+    compute_ue_readable_fraction,
     dither_spike_batch,
     extract_session_trials,
     fetch_session,
@@ -27,10 +32,12 @@ from readsync.realdata import (
     loaded_session_from_neo_segment,
     parse_brochier_odml,
     run_part_a_calibration,
+    run_part_b_validation,
     save_extracted_session,
     select_units_and_pairs,
     simulate_from_hmm_params,
     summarize_part_a_results,
+    summarize_part_b_results,
 )
 from readsync.seeds import make_rngs
 from readsync.types import (
@@ -47,6 +54,8 @@ from readsync.types import (
     RealDataSurrogateConfig,
     SessionFileSpec,
     SpikeBatch,
+    load_grid_config,
+    load_observers_config,
     load_realdata_config,
 )
 
@@ -136,7 +145,7 @@ def _make_synthetic_config(
 
 def test_realdata_yaml_config_loads_and_validates() -> None:
     cfg = load_realdata_config(REPO_ROOT / "config" / "realdata.yaml")
-    assert cfg.status == "provisional"
+    assert cfg.status == "frozen"
     assert cfg.dataset.primary == "brochier_2018_macaque_m1"
     assert cfg.dataset.license == "CC-BY-4.0"
     assert cfg.splits.part_a_sessions == ("l101210-001",)
@@ -615,3 +624,236 @@ def test_part_a_calibration_and_ppc_integration(tmp_path: Path) -> None:
     peak_lag = float(lag_ppc["ccg_lags_ms"][int(np.argmax(lag_ppc["ccg_hz"]))])
     assert peak_lag == 3.0
     assert float(lag_ppc["isi_hist"].sum()) <= 1.0 + 1e-12
+
+
+def test_compute_ue_readable_fraction_strictly_causal() -> None:
+    ue_mask = np.zeros((3, 250), dtype=np.bool_)
+    ue_mask[0, 50] = True
+    ue_mask[1, 120] = True
+    ue_mask[2, 80] = True
+
+    alarms = np.zeros((3, 250), dtype=np.bool_)
+    alarms[0, 45] = True  # 5 ms BEFORE UE at 50 -> must NOT count when pre_window_s=0.0
+    alarms[1, 130] = True  # 10 ms AFTER UE at 120 -> counts
+    alarms[2, 190] = True  # 110 ms AFTER UE at 80 (> 100 ms budget) -> must NOT count
+
+    n_ues, n_hits, frac = compute_ue_readable_fraction(
+        alarms,
+        ue_mask,
+        dt=0.001,
+        bin_width_s=0.001,
+        latency_budget_s=0.100,
+    )
+    assert n_ues == 3
+    assert n_hits == 1
+    assert frac == pytest.approx(1.0 / 3.0)
+
+    # Explicit non-zero pre_window_s matches the pre-UE alarm as requested.
+    n_ues_pre, n_hits_pre, _ = compute_ue_readable_fraction(
+        alarms,
+        ue_mask,
+        dt=0.001,
+        bin_width_s=0.001,
+        latency_budget_s=0.100,
+        pre_window_s=0.010,
+    )
+    assert n_ues_pre == 3
+    assert n_hits_pre == 2
+
+
+def test_part_b_lock_validation_low_rate_and_disjoint_surrogates(tmp_path: Path) -> None:
+    from types import MappingProxyType
+
+    real_cfg = load_realdata_config(REPO_ROOT / "config" / "realdata.yaml")
+    grid_cfg = load_grid_config(REPO_ROOT / "config" / "grids" / "confirmatory.yaml")
+    obs_cfg = load_observers_config(REPO_ROOT / "config" / "observers.yaml")
+
+    assert real_cfg.splits.part_b_locked is True
+    assert real_cfg.analysis.part_b_seed_phase == "confirmatory"
+    assert real_cfg.analysis.part_b_seed >= 100_000
+    with pytest.raises(PartBLockedError):
+        real_cfg.assert_session_allowed("i140703-001", allow_part_b=False)
+    with pytest.raises(PartBLockedError):
+        real_cfg.assert_session_allowed("i140703-001", allow_part_b=True)
+
+    # Pair (0, 1): strongly synchronized in trial-locked window so held-out UEs are guaranteed.
+    # Unit 2: low firing rate (~1.5 Hz < 3.371 Hz) to verify C-S does not crash on quiet strata.
+    p_sync = GenParams(
+        n_neurons=2, phi=1.0, nu=15.0, lambda_bar=25.0, cv_g=0.2, tau_g=0.1, tau_s=0.15, dt=0.001
+    )
+    cond_sync = Condition(
+        "synth_b_sync",
+        "trial_structured",
+        p_sync,
+        duration_s=0.6,
+        n_trials=24,
+        lock_window_s=(0.15, 0.35),
+        p_lock=0.95,
+    )
+    b_sync, _ = generate_batch(cond_sync, make_rngs("dev", cond_sync.condition_hash(), 7))
+
+    p_low = GenParams(
+        n_neurons=2, phi=1.0, nu=0.0, lambda_bar=1.5, cv_g=0.1, tau_g=0.1, tau_s=0.1, dt=0.001
+    )
+    cond_low = Condition("synth_b_low", "ongoing", p_low, duration_s=0.6, n_trials=24)
+    b_low, _ = generate_batch(cond_low, make_rngs("dev", cond_low.condition_hash(), 8))
+
+    b_pg = SpikeBatch(x=torch.cat([b_sync.x, b_low.x[:, :1, :]], dim=1), dt=0.001)
+    units = tuple(
+        UnitRecord(ch, 1, True, False, False, np.empty(0, dtype=np.float64), snr=4.0)
+        for ch in (1, 2, 3)
+    )
+    um = tuple(
+        UnitSelectionMetrics(ch, 1, True, 0.0, 20.0 if ch < 3 else 1.5, 0.0, 1.0, 4.0, True, "ok")
+        for ch in (1, 2, 3)
+    )
+    log = ExclusionLog(
+        session_id="synth-b",
+        n_total_units=3,
+        n_excluded_non_sua=0,
+        n_sua_units=3,
+        n_excluded_isi=0,
+        n_excluded_low_rate=0,
+        n_excluded_drift=0,
+        n_excluded_presence=0,
+        n_selected_units=3,
+        n_total_pairs=2,
+        n_excluded_same_electrode=0,
+        n_valid_pairs=2,
+        n_total_trials=24,
+        n_valid_trials=24,
+        trials_per_stratum=MappingProxyType({"PG": 24}),
+        unit_metrics=um,
+    )
+    extracted = ExtractedSession(
+        session_id="synth-b",
+        subject="monkey_B",
+        selected_units=units,
+        valid_pairs=np.array([[0, 1], [0, 2]], dtype=np.int64),
+        exclusion_log=log,
+        batches_by_stratum=MappingProxyType({"PG": b_pg}),
+        clipped_multi_spike_bins=MappingProxyType({"PG": 0}),
+    )
+
+    cfg_b = dataclasses.replace(
+        real_cfg,
+        dataset=dataclasses.replace(
+            real_cfg.dataset,
+            sessions={
+                **real_cfg.dataset.sessions,
+                "synth-b": dataclasses.replace(
+                    real_cfg.dataset.sessions["i140703-001"], session_id="synth-b"
+                ),
+            },
+        ),
+        splits=RealDataSplitsConfig(
+            part_a_sessions=("l101210-001",),
+            part_b_sessions=("synth-b",),
+            part_b_locked=True,
+        ),
+        surrogates=RealDataSurrogateConfig(dither_half_width_s=0.005, n_surrogates=14),
+        analysis=dataclasses.replace(
+            real_cfg.analysis,
+            hmm_n_restarts=1,
+            hmm_max_iter=15,
+            hmm_n_top_uea_pairs=2,
+        ),
+    )
+
+    # Locked Part B must refuse even when allow_part_b=True.
+    with pytest.raises(PartBLockedError):
+        run_part_b_validation(
+            extracted,
+            cfg_b,
+            observers_cfg=obs_cfg,
+            eval_cfg=grid_cfg.evaluation,
+            allow_part_b=True,
+        )
+
+    cfg_b_unlocked = dataclasses.replace(
+        cfg_b,
+        splits=dataclasses.replace(cfg_b.splits, part_b_locked=False),
+    )
+    # Unlocked Part B still refuses unless allow_part_b=True, and refuses Part A sessions.
+    with pytest.raises(PartBLockedError):
+        run_part_b_validation(
+            extracted,
+            cfg_b_unlocked,
+            observers_cfg=obs_cfg,
+            eval_cfg=grid_cfg.evaluation,
+            allow_part_b=False,
+        )
+    wrong_part_a = dataclasses.replace(extracted, session_id="l101210-001")
+    with pytest.raises(ValueError, match="Part B session"):
+        run_part_b_validation(
+            wrong_part_a,
+            cfg_b_unlocked,
+            observers_cfg=obs_cfg,
+            eval_cfg=grid_cfg.evaluation,
+            allow_part_b=True,
+        )
+
+    out_zarr = tmp_path / "partB_eval.zarr"
+    ds = run_part_b_validation(
+        extracted,
+        cfg_b_unlocked,
+        observers_cfg=obs_cfg,
+        eval_cfg=grid_cfg.evaluation,
+        output_path=out_zarr,
+        allow_part_b=True,
+        max_eval_pairs=2,
+        extrap_n_values=(2, 4),
+        extrap_n_seeds=3,
+        extrap_duration_s=6.0,
+    )
+    assert out_zarr.exists()
+    assert ds.attrs["phase"] == "realdata_part_b"
+    assert ds.attrs["config_hash"] == cfg_b_unlocked.config_hash()
+    assert ds.attrs["seed_phase"] == "confirmatory"
+    assert int(ds.attrs["n_surrogates_cal"]) == 7
+    assert int(ds.attrs["n_surrogates_chance"]) == 7
+    assert np.all(ds["hmm_fit_delta_ll"].values >= -1e-12)
+    assert np.all(np.isfinite(ds["extrap_o2_pd_mean"].values))
+    assert np.all(np.isfinite(ds["extrap_mip_o2_pd_mean"].values))
+
+    # Reloaded dataset must match and show genuine readable fraction above dither chance.
+    ds_disk = load_results_zarr(out_zarr)
+    assert int(np.sum(ds_disk["n_ues_heldout"].values)) > 0
+    sync_rows = np.flatnonzero(
+        (ds_disk["eval_pair_u0"].values == 0) & (ds_disk["eval_pair_u1"].values == 1)
+    )
+    assert sync_rows.size == 1
+    si = int(sync_rows[0])
+    assert int(ds_disk["n_ues_heldout"].values[si]) > 0
+    assert float(ds_disk["o2f_readable_fraction"].values[si]) > float(
+        ds_disk["o2f_dither_chance_fraction"].values[si]
+    )
+
+    summary = summarize_part_b_results(ds_disk)
+    assert summary["session_id"] == "synth-b"
+    assert summary["n_pairs_with_ues"] >= 1
+    assert summary["n_surrogates_cal"] == 7
+    assert summary["n_surrogates_chance"] == 7
+    assert summary["exploratory_extrapolation"]["exploratory"] is True
+    assert "curve_mip" in summary["exploratory_extrapolation"]
+    assert "O2f_paired_diff" in summary["readable_fraction"]
+    assert "readable_fraction_ue_weighted" in summary
+    assert "heldout_dither_far_hz" in summary
+
+    # Explicitly verify C-S does not crash on a low-stratum-rate pair (~1.5 Hz < 3.371 Hz).
+    extracted_low = dataclasses.replace(
+        extracted,
+        valid_pairs=np.array([[0, 2]], dtype=np.int64),
+    )
+    ds_low = run_part_b_validation(
+        extracted_low,
+        cfg_b_unlocked,
+        observers_cfg=obs_cfg,
+        eval_cfg=grid_cfg.evaluation,
+        allow_part_b=True,
+        max_eval_pairs=1,
+        extrap_n_values=(2,),
+        extrap_n_seeds=2,
+        extrap_duration_s=6.0,
+    )
+    assert int(ds_low.sizes["eval_pair"]) == 1
