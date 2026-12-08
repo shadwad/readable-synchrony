@@ -42,3 +42,4 @@ evaluation:
   refractory_ms: 50.0
   lag_grid_ms: [0.0, 10.0, 25.0, 50.0, 100.0, 200.0]
   sesoi_pd: 0.05
+  alarm_mode: exceedance

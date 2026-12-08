@@ -1,5 +1,5 @@
-# Real-data protocol configuration.
-status: provisional
+# Real-data protocol configuration (frozen; Part B remains locked).
+status: frozen
 
 dataset:
   primary: brochier_2018_macaque_m1

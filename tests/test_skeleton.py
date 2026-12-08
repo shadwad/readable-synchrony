@@ -303,7 +303,7 @@ def test_grid_configs_validate_into_dataclasses(rel_path: str) -> None:
 def test_auxiliary_yaml_configs_parse(rel_path: str) -> None:
     data = yaml.safe_load((REPO_ROOT / rel_path).read_text(encoding="utf-8"))
     assert isinstance(data, dict)
-    assert data["status"] == "provisional"
+    assert data["status"] in ("provisional", "frozen")
 
 
 def test_version_exposed() -> None:

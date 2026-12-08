@@ -6,6 +6,10 @@ import yaml
 
 PYTHON = sys.executable
 REALDATA_CONFIG = config.get("realdata_config", "config/realdata.yaml")
+PILOT_GRID_CONFIG = config.get("pilot_grid_config", "config/grids/pilot.yaml")
+CONFIRMATORY_GRID_CONFIG = config.get("confirmatory_grid_config", "config/grids/confirmatory.yaml")
+OBSERVERS_CONFIG = config.get("observers_config", "config/observers.yaml")
+WORKERS = int(config.get("workers", 2))
 _RD_YAML = yaml.safe_load(Path(REALDATA_CONFIG).read_text(encoding="utf-8"))
 PART_A_SESSION = config.get("part_a_session", _RD_YAML["splits"]["part_a_sessions"][0])
 REALDATA_DIR = _RD_YAML["dataset"]["data_dir"]
@@ -20,6 +24,162 @@ rule all:
         "figures/t7_readability.pdf",
         "figures/realdata_partA_params.pdf",
         "figures/realdata_partA_ppc.pdf",
+
+
+rule pilot:
+    input:
+        "results/pilot/summary.zarr",
+        "results/pilot/pilot_report.json",
+
+
+rule pilot_e1:
+    input:
+        grid=PILOT_GRID_CONFIG,
+        obs=OBSERVERS_CONFIG,
+    output:
+        zarr=directory("results/pilot/e1_theory.zarr"),
+    threads: 2
+    shell:
+        '"{PYTHON}" -m readsync.pipeline run-block --block e1_theory --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr}'
+
+
+rule pilot_e2:
+    input:
+        grid=PILOT_GRID_CONFIG,
+        obs=OBSERVERS_CONFIG,
+    output:
+        zarr=directory("results/pilot/e2_readability.zarr"),
+    threads: WORKERS
+    shell:
+        '"{PYTHON}" -m readsync.pipeline run-block --block e2_readability --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {WORKERS}'
+
+
+rule pilot_e3:
+    input:
+        grid=PILOT_GRID_CONFIG,
+        obs=OBSERVERS_CONFIG,
+    output:
+        zarr=directory("results/pilot/e3_confound_lags.zarr"),
+    threads: WORKERS
+    shell:
+        '"{PYTHON}" -m readsync.pipeline run-block --block e3_confound_lags --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {WORKERS}'
+
+
+rule pilot_e4:
+    input:
+        grid=PILOT_GRID_CONFIG,
+        obs=OBSERVERS_CONFIG,
+    output:
+        zarr=directory("results/pilot/e4_circuits.zarr"),
+    threads: WORKERS
+    shell:
+        '"{PYTHON}" -m readsync.pipeline run-block --block e4_circuits --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {WORKERS}'
+
+
+rule pilot_e6:
+    input:
+        grid=PILOT_GRID_CONFIG,
+        obs=OBSERVERS_CONFIG,
+    output:
+        zarr=directory("results/pilot/e6_robustness.zarr"),
+    threads: WORKERS
+    shell:
+        '"{PYTHON}" -m readsync.pipeline run-block --block e6_robustness --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {WORKERS}'
+
+
+rule pilot_aggregate:
+    input:
+        grid=PILOT_GRID_CONFIG,
+        obs=OBSERVERS_CONFIG,
+        e1=rules.pilot_e1.output.zarr,
+        e2=rules.pilot_e2.output.zarr,
+        e3=rules.pilot_e3.output.zarr,
+        e4=rules.pilot_e4.output.zarr,
+        e6=rules.pilot_e6.output.zarr,
+    output:
+        zarr=directory("results/pilot/summary.zarr"),
+        report="results/pilot/pilot_report.json",
+    threads: 2
+    shell:
+        '"{PYTHON}" -m readsync.pipeline aggregate --grid-config {input.grid} --observers-config {input.obs} --e1 {input.e1} --e2 {input.e2} --e3 {input.e3} --e4 {input.e4} --e6 {input.e6} --output {output.zarr} --report-json {output.report}'
+
+
+rule confirmatory:
+    input:
+        "results/confirmatory/summary.zarr",
+        "results/confirmatory/confirmatory_report.json",
+
+
+rule confirmatory_e1:
+    input:
+        grid=CONFIRMATORY_GRID_CONFIG,
+        obs=OBSERVERS_CONFIG,
+    output:
+        zarr=directory("results/confirmatory/e1_theory.zarr"),
+    threads: 2
+    shell:
+        '"{PYTHON}" -m readsync.pipeline run-block --block e1_theory --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr}'
+
+
+rule confirmatory_e2:
+    input:
+        grid=CONFIRMATORY_GRID_CONFIG,
+        obs=OBSERVERS_CONFIG,
+    output:
+        zarr=directory("results/confirmatory/e2_readability.zarr"),
+    threads: WORKERS
+    shell:
+        '"{PYTHON}" -m readsync.pipeline run-block --block e2_readability --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {WORKERS}'
+
+
+rule confirmatory_e3:
+    input:
+        grid=CONFIRMATORY_GRID_CONFIG,
+        obs=OBSERVERS_CONFIG,
+    output:
+        zarr=directory("results/confirmatory/e3_confound_lags.zarr"),
+    threads: WORKERS
+    shell:
+        '"{PYTHON}" -m readsync.pipeline run-block --block e3_confound_lags --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {WORKERS}'
+
+
+rule confirmatory_e4:
+    input:
+        grid=CONFIRMATORY_GRID_CONFIG,
+        obs=OBSERVERS_CONFIG,
+    output:
+        zarr=directory("results/confirmatory/e4_circuits.zarr"),
+    threads: WORKERS
+    shell:
+        '"{PYTHON}" -m readsync.pipeline run-block --block e4_circuits --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {WORKERS}'
+
+
+rule confirmatory_e6:
+    input:
+        grid=CONFIRMATORY_GRID_CONFIG,
+        obs=OBSERVERS_CONFIG,
+    output:
+        zarr=directory("results/confirmatory/e6_robustness.zarr"),
+    threads: WORKERS
+    shell:
+        '"{PYTHON}" -m readsync.pipeline run-block --block e6_robustness --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {WORKERS}'
+
+
+rule confirmatory_aggregate:
+    input:
+        grid=CONFIRMATORY_GRID_CONFIG,
+        obs=OBSERVERS_CONFIG,
+        e1=rules.confirmatory_e1.output.zarr,
+        e2=rules.confirmatory_e2.output.zarr,
+        e3=rules.confirmatory_e3.output.zarr,
+        e4=rules.confirmatory_e4.output.zarr,
+        e6=rules.confirmatory_e6.output.zarr,
+    output:
+        zarr=directory("results/confirmatory/summary.zarr"),
+        report="results/confirmatory/confirmatory_report.json",
+    threads: 2
+    shell:
+        '"{PYTHON}" -m readsync.pipeline aggregate --grid-config {input.grid} --observers-config {input.obs} --e1 {input.e1} --e2 {input.e2} --e3 {input.e3} --e4 {input.e4} --e6 {input.e6} --output {output.zarr} --report-json {output.report} --strict-pc-gate'
 
 
 rule realdata_partA:

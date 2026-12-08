@@ -1,5 +1,5 @@
-# Observer ladder specification.
-status: provisional
+# Observer ladder specification (frozen).
+status: frozen
 
 ideal:
   O1:
@@ -57,6 +57,12 @@ circuits:
     tau_rate_trace_ms: 50.0
 
 learned:
+  role: secondary
+  dtype: float32
+  batch_size: 32
+  max_epochs: 30
+  early_stopping_patience: 5
+  max_wall_minutes: 60
   L_SNN:
     hidden_size: 64
     max_delay_ms: 50.0

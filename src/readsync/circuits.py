@@ -382,12 +382,14 @@ class _BaseCircuitObserver:
         high: float = 25.0,
         n_iter: int = 18,
         seed: int = 0,
+        rng: np.random.Generator | None = None,
+        include_initial_episode: bool = False,
     ) -> CalibrationResult:
         """Calibrate output neuron threshold ``cfg.theta_O`` in spiking mode to hit target FAR."""
         if not calibration_items:
             raise ValueError("calibration_items must be non-empty")
         refrac = self.cfg.refractory_s if refractory_s is None else float(refractory_s)
-        cal_rng = np.random.default_rng(seed)
+        cal_rng = rng if rng is not None else np.random.default_rng(seed)
 
         # Precompute detector drives and common uniform draws so FAR(theta_O) is monotone.
         precomputed_drives: list[torch.Tensor] = []
@@ -444,6 +446,7 @@ class _BaseCircuitObserver:
             refractory_s=refrac,
             latency_budget_s=latency_budget_s,
             pre_window_s=pre_window_s,
+            include_initial_episode=include_initial_episode,
         )
         self.cfg.theta_O = cal_res.threshold
         return cal_res

@@ -302,7 +302,8 @@ def generate_from_params(
         g_arr = _sample_ou_lognormal_gain(
             n_trials, n_steps, params.cv_g, params.tau_g, params.dt, rng
         )
-        z_arr = (g_arr >= 1.0).astype(np.int8)
+        # Map continuous gain to the nearest discrete nominal state for O2* reference.
+        z_arr = (np.abs(g_arr - gains_lut[1]) < np.abs(g_arr - gains_lut[0])).astype(np.int8)
     else:
         raise ValueError(
             f"Unknown gain_mode {gain_mode!r}; expected one of "

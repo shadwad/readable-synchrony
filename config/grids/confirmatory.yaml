@@ -1,8 +1,7 @@
 # Confirmatory phase grid (seeds >= 100,000).
-# PROVISIONAL PLACEHOLDER: Do NOT execute confirmatory runs until finalized
-# after real-data Part A calibration and frozen preregistration.
+# Frozen preregistered configuration after pilot power and compute calibration.
 phase: confirmatory
-status: provisional_unfrozen
+status: frozen
 
 seeds:
   eval_start: 100000
@@ -45,3 +44,4 @@ evaluation:
   sesoi_pd: 0.05
   uea_power_threshold: 0.8
   unreadable_pd_threshold: 0.5
+  alarm_mode: exceedance

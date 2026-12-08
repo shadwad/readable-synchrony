@@ -813,9 +813,9 @@ def tost_equivalence(
         se = float(np.std(boot, ddof=1))
         ci90_low, ci90_high = (float(v) for v in np.quantile(boot, [0.05, 0.95]))
         ci95_low, ci95_high = (float(v) for v in np.quantile(boot, [0.025, 0.975]))
-        # Exact percentile-bootstrap one-sided p-values dual to the 90% percentile CI.
-        p_lower = float(np.mean(boot <= -sesoi))
-        p_upper = float(np.mean(boot >= sesoi))
+        # Continuity-corrected one-sided bootstrap p-values prevent exact 0 from bypassing Holm.
+        p_lower = float((1.0 + np.sum(boot <= -sesoi)) / (n_resamples + 1.0))
+        p_upper = float((1.0 + np.sum(boot >= sesoi)) / (n_resamples + 1.0))
 
     p_tost = max(p_lower, p_upper)
     if ci90_low >= -sesoi and ci90_high <= sesoi:

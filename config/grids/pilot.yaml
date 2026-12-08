@@ -44,3 +44,4 @@ evaluation:
   sesoi_pd: 0.05
   uea_power_threshold: 0.8
   unreadable_pd_threshold: 0.5
+  alarm_mode: exceedance

@@ -361,6 +361,7 @@ class EvaluationConfig:
     sesoi_pd: float
     uea_power_threshold: float | None = None
     unreadable_pd_threshold: float | None = None
+    alarm_mode: Literal["exceedance", "crossing"] = "exceedance"
 
     def __post_init__(self) -> None:
         if self.target_far_hz <= 0.0:
@@ -375,6 +376,10 @@ class EvaluationConfig:
             raise ValueError(f"sesoi_pd must be > 0, got {self.sesoi_pd}")
         if any(lag < 0.0 for lag in self.lag_grid_s):
             raise ValueError(f"All lag_grid_s values must be >= 0, got {self.lag_grid_s}")
+        if self.alarm_mode not in ("exceedance", "crossing"):
+            raise ValueError(
+                f"alarm_mode must be 'exceedance' or 'crossing', got {self.alarm_mode!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -450,6 +455,7 @@ class GridConfig:
                 "sesoi_pd": self.evaluation.sesoi_pd,
                 "uea_power_threshold": self.evaluation.uea_power_threshold,
                 "unreadable_pd_threshold": self.evaluation.unreadable_pd_threshold,
+                "alarm_mode": self.evaluation.alarm_mode,
             },
         }
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
@@ -494,6 +500,7 @@ def load_grid_config(path: str | Path) -> GridConfig:
             if ev.get("unreadable_pd_threshold") is None
             else float(ev["unreadable_pd_threshold"])
         ),
+        alarm_mode=str(ev.get("alarm_mode", "exceedance")),  # type: ignore[arg-type]
     )
 
     probs = tuple(float(v) for v in g.get("gain_state_probs", (0.8, 0.2)))
@@ -1246,4 +1253,302 @@ def load_realdata_config(path: str | Path) -> RealDataConfig:
         surrogates=surrogates,
         splits=splits,
         analysis=analysis,
+    )
+
+
+def _validate_stagger_groups(val: int | str | None, name: str) -> int | str | None:
+    if val is None or val == "auto":
+        return val
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        raise ValueError(f"{name} must be None, 'auto', or int >= 1, got {val!r}")
+    return val
+
+
+@dataclass(frozen=True)
+class UEAObserverConfig:
+    """Validated UEA observer parameters in internal SI units (seconds)."""
+
+    methods: tuple[str, ...]
+    bin_widths_s: tuple[float, ...]
+    window_s: float
+    step_s: float
+    alpha: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "methods", tuple(str(m) for m in self.methods))
+        object.__setattr__(self, "bin_widths_s", tuple(float(w) for w in self.bin_widths_s))
+        if not self.methods:
+            raise ValueError("uea.methods must be non-empty")
+        invalid_m = [m for m in self.methods if m not in VALID_UEA_METHODS]
+        if invalid_m:
+            raise ValueError(f"Invalid uea.methods {invalid_m}; expected {VALID_UEA_METHODS}")
+        if not self.bin_widths_s or any(
+            not math.isfinite(w) or w <= 0.0 for w in self.bin_widths_s
+        ):
+            raise ValueError("uea.bin_widths_s must contain finite positive durations")
+        _require_finite(self.window_s, "uea.window_s")
+        _require_finite(self.step_s, "uea.step_s")
+        _require_finite(self.alpha, "uea.alpha")
+        if self.window_s <= 0.0 or self.step_s <= 0.0:
+            raise ValueError("uea.window_s and uea.step_s must be > 0")
+        if not (0.0 < self.alpha < 1.0):
+            raise ValueError(f"uea.alpha must be in (0, 1), got {self.alpha}")
+
+
+@dataclass(frozen=True)
+class CircuitsObserverConfig:
+    """Validated hand-designed circuit parameters in internal SI units (seconds)."""
+
+    modes: tuple[str, ...]
+    parameterizations: tuple[str, ...]
+    cs_tau_eps_s: float
+    cs_delay_step_s: float
+    cs_n_null_copies: int
+    cs_stagger_groups: int | str | None
+    cg_tau_rate_trace_s: float
+    csg_tau_eps_s: float
+    csg_delay_step_s: float
+    csg_n_null_copies: int
+    csg_stagger_groups: int | str | None
+    csg_tau_rate_trace_s: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "modes", tuple(str(m) for m in self.modes))
+        object.__setattr__(
+            self, "parameterizations", tuple(str(p) for p in self.parameterizations)
+        )
+        if not self.modes or any(m not in ("rate", "spiking") for m in self.modes):
+            raise ValueError(f"Invalid circuit modes: {self.modes}")
+        if not self.parameterizations or any(
+            p not in ("derived", "tuned") for p in self.parameterizations
+        ):
+            raise ValueError(f"Invalid circuit parameterizations: {self.parameterizations}")
+        for attr in (
+            "cs_tau_eps_s",
+            "cs_delay_step_s",
+            "cg_tau_rate_trace_s",
+            "csg_tau_eps_s",
+            "csg_delay_step_s",
+            "csg_tau_rate_trace_s",
+        ):
+            _require_finite(getattr(self, attr), f"circuits.{attr}")
+        if self.cs_tau_eps_s <= 0.0 or self.csg_tau_eps_s <= 0.0:
+            raise ValueError("Circuit tau_eps_s must be > 0")
+        if self.cs_delay_step_s < 0.0 or self.csg_delay_step_s < 0.0:
+            raise ValueError("Circuit delay_step_s must be >= 0")
+        if self.cs_n_null_copies < 1 or self.csg_n_null_copies < 1:
+            raise ValueError("Circuit n_null_copies must be >= 1")
+        if self.cg_tau_rate_trace_s <= 0.0 or self.csg_tau_rate_trace_s <= 0.0:
+            raise ValueError("Circuit tau_rate_trace_s must be > 0")
+        _validate_stagger_groups(self.cs_stagger_groups, "cs_stagger_groups")
+        _validate_stagger_groups(self.csg_stagger_groups, "csg_stagger_groups")
+
+
+@dataclass(frozen=True)
+class LearnedObserverSpec:
+    """Validated architecture, sequence, and training-budget settings for L-SNN and L-GRU."""
+
+    lsnn_hidden_size: int
+    lsnn_max_delay_s: float
+    lsnn_target_rate_hz: tuple[float, float]
+    lsnn_sequence_s: float
+    lsnn_train_lag_s: float
+    lgru_num_layers: int
+    lgru_hidden_size: int
+    lgru_sequence_s: float
+    lgru_train_lag_s: float
+    role: str = "secondary"
+    dtype: str = "float32"
+    batch_size: int = 32
+    max_epochs: int = 30
+    early_stopping_patience: int = 5
+    max_wall_minutes: float = 60.0
+
+    def __post_init__(self) -> None:
+        tr = tuple(float(v) for v in self.lsnn_target_rate_hz)
+        if len(tr) != 2:
+            raise ValueError(f"lsnn_target_rate_hz must have length 2, got {len(tr)}")
+        object.__setattr__(self, "lsnn_target_rate_hz", tr)
+        for attr in (
+            "lsnn_max_delay_s",
+            "lsnn_sequence_s",
+            "lsnn_train_lag_s",
+            "lgru_sequence_s",
+            "lgru_train_lag_s",
+            "max_wall_minutes",
+        ):
+            _require_finite(getattr(self, attr), f"learned.{attr}")
+        _require_finite(tr[0], "learned.lsnn_target_rate_hz[0]")
+        _require_finite(tr[1], "learned.lsnn_target_rate_hz[1]")
+        if self.lsnn_hidden_size < 1 or self.lgru_hidden_size < 1 or self.lgru_num_layers < 1:
+            raise ValueError("Learned network sizes and layer counts must be >= 1")
+        if self.lsnn_max_delay_s < 0.0:
+            raise ValueError(f"lsnn_max_delay_s must be >= 0, got {self.lsnn_max_delay_s}")
+        if not (0.0 <= tr[0] < tr[1]):
+            raise ValueError(f"lsnn_target_rate_hz must satisfy 0 <= lo < hi, got {tr}")
+        if self.lsnn_sequence_s <= 0.0 or self.lgru_sequence_s <= 0.0:
+            raise ValueError("Learned sequence durations must be > 0")
+        if self.lsnn_train_lag_s < 0.0 or self.lgru_train_lag_s < 0.0:
+            raise ValueError("Learned train_lag_s must be >= 0")
+        if self.role not in ("secondary", "confirmatory"):
+            raise ValueError(f"learned.role must be 'secondary' or 'confirmatory', got {self.role}")
+        if self.dtype not in ("float32", "float64"):
+            raise ValueError(f"learned.dtype must be 'float32' or 'float64', got {self.dtype}")
+        if self.batch_size < 1 or self.max_epochs < 1 or self.early_stopping_patience < 1:
+            raise ValueError("batch_size, max_epochs, and early_stopping_patience must be >= 1")
+        if self.max_wall_minutes <= 0.0:
+            raise ValueError(f"max_wall_minutes must be > 0, got {self.max_wall_minutes}")
+
+
+@dataclass(frozen=True)
+class ObserversConfig:
+    """Validated observer ladder YAML configuration."""
+
+    status: str
+    o2_lags_s: tuple[float, ...]
+    fitted_n_restarts: int
+    uea: UEAObserverConfig
+    circuits: CircuitsObserverConfig
+    learned: LearnedObserverSpec
+    o1f_n_restarts: int = 5
+
+    def __post_init__(self) -> None:
+        lags = tuple(float(v) for v in self.o2_lags_s)
+        object.__setattr__(self, "o2_lags_s", lags)
+        if not isinstance(self.status, str) or not self.status.strip():
+            raise ValueError(f"ObserversConfig.status must be non-empty, got {self.status!r}")
+        if not lags or any(not math.isfinite(v) or v < 0.0 for v in lags):
+            raise ValueError(f"o2_lags_s must contain finite values >= 0, got {lags}")
+        if list(lags) != sorted(lags) or len(set(lags)) != len(lags):
+            raise ValueError(f"o2_lags_s must be strictly increasing, got {lags}")
+        if self.fitted_n_restarts < 1 or self.o1f_n_restarts < 1:
+            raise ValueError("fitted_n_restarts and o1f_n_restarts must be >= 1")
+
+    def config_hash(self) -> str:
+        """Stable SHA-256 digest of the canonical observers configuration."""
+        payload = {
+            "status": self.status,
+            "o2_lags_s": list(self.o2_lags_s),
+            "o1f_n_restarts": self.o1f_n_restarts,
+            "fitted_n_restarts": self.fitted_n_restarts,
+            "uea": {
+                "methods": list(self.uea.methods),
+                "bin_widths_s": list(self.uea.bin_widths_s),
+                "window_s": self.uea.window_s,
+                "step_s": self.uea.step_s,
+                "alpha": self.uea.alpha,
+            },
+            "circuits": {
+                "modes": list(self.circuits.modes),
+                "parameterizations": list(self.circuits.parameterizations),
+                "cs_tau_eps_s": self.circuits.cs_tau_eps_s,
+                "cs_delay_step_s": self.circuits.cs_delay_step_s,
+                "cs_n_null_copies": self.circuits.cs_n_null_copies,
+                "cs_stagger_groups": self.circuits.cs_stagger_groups,
+                "cg_tau_rate_trace_s": self.circuits.cg_tau_rate_trace_s,
+                "csg_tau_eps_s": self.circuits.csg_tau_eps_s,
+                "csg_delay_step_s": self.circuits.csg_delay_step_s,
+                "csg_n_null_copies": self.circuits.csg_n_null_copies,
+                "csg_stagger_groups": self.circuits.csg_stagger_groups,
+                "csg_tau_rate_trace_s": self.circuits.csg_tau_rate_trace_s,
+            },
+            "learned": {
+                "role": self.learned.role,
+                "dtype": self.learned.dtype,
+                "batch_size": self.learned.batch_size,
+                "max_epochs": self.learned.max_epochs,
+                "early_stopping_patience": self.learned.early_stopping_patience,
+                "max_wall_minutes": self.learned.max_wall_minutes,
+                "lsnn_hidden_size": self.learned.lsnn_hidden_size,
+                "lsnn_max_delay_s": self.learned.lsnn_max_delay_s,
+                "lsnn_target_rate_hz": list(self.learned.lsnn_target_rate_hz),
+                "lsnn_sequence_s": self.learned.lsnn_sequence_s,
+                "lsnn_train_lag_s": self.learned.lsnn_train_lag_s,
+                "lgru_num_layers": self.learned.lgru_num_layers,
+                "lgru_hidden_size": self.learned.lgru_hidden_size,
+                "lgru_sequence_s": self.learned.lgru_sequence_s,
+                "lgru_train_lag_s": self.learned.lgru_train_lag_s,
+            },
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _parse_stagger_groups(val: Any) -> int | str | None:
+    if val is None or val == "auto":
+        return val
+    return int(val)
+
+
+def load_observers_config(path: str | Path) -> ObserversConfig:
+    """Parse and validate ``config/observers.yaml`` into an ``ObserversConfig``."""
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Expected YAML mapping in {path}")
+
+    ideal = raw["ideal"]
+    lags_s = tuple(float(v) / 1000.0 for v in ideal["O2_lag"]["lags_ms"])
+    o1f_restarts = int(ideal["O1f"].get("n_restarts", 5))
+    o2f_restarts = int(ideal["O2f"].get("n_restarts", 5))
+
+    uea_raw = raw["uea"]
+    uea_cfg = UEAObserverConfig(
+        methods=tuple(str(m) for m in uea_raw["methods"]),
+        bin_widths_s=tuple(float(w) / 1000.0 for w in uea_raw["bin_widths_ms"]),
+        window_s=float(uea_raw["window_ms"]) / 1000.0,
+        step_s=float(uea_raw["step_ms"]) / 1000.0,
+        alpha=float(uea_raw["alpha"]),
+    )
+
+    c_raw = raw["circuits"]
+    cs_raw = c_raw["C_S"]
+    cg_raw = c_raw["C_G"]
+    csg_raw = c_raw["C_SG"]
+    circuits_cfg = CircuitsObserverConfig(
+        modes=tuple(str(m) for m in c_raw["modes"]),
+        parameterizations=tuple(str(p) for p in c_raw["parameterizations"]),
+        cs_tau_eps_s=float(cs_raw["tau_eps_ms"]) / 1000.0,
+        cs_delay_step_s=float(cs_raw["delay_step_ms"]) / 1000.0,
+        cs_n_null_copies=int(cs_raw["n_null_copies"]),
+        cs_stagger_groups=_parse_stagger_groups(cs_raw.get("stagger_groups", "auto")),
+        cg_tau_rate_trace_s=float(cg_raw["tau_rate_trace_ms"]) / 1000.0,
+        csg_tau_eps_s=float(csg_raw["tau_eps_ms"]) / 1000.0,
+        csg_delay_step_s=float(csg_raw["delay_step_ms"]) / 1000.0,
+        csg_n_null_copies=int(csg_raw["n_null_copies"]),
+        csg_stagger_groups=_parse_stagger_groups(csg_raw.get("stagger_groups", "auto")),
+        csg_tau_rate_trace_s=float(csg_raw["tau_rate_trace_ms"]) / 1000.0,
+    )
+
+    l_raw = raw["learned"]
+    lsnn_raw = l_raw["L_SNN"]
+    lgru_raw = l_raw["L_GRU"]
+    tr_raw = lsnn_raw["target_rate_hz"]
+    if not isinstance(tr_raw, Sequence) or len(tr_raw) != 2:
+        raise ValueError(f"L_SNN.target_rate_hz must be a 2-element sequence in {path}")
+    learned_cfg = LearnedObserverSpec(
+        lsnn_hidden_size=int(lsnn_raw["hidden_size"]),
+        lsnn_max_delay_s=float(lsnn_raw["max_delay_ms"]) / 1000.0,
+        lsnn_target_rate_hz=(float(tr_raw[0]), float(tr_raw[1])),
+        lsnn_sequence_s=float(lsnn_raw["sequence_s"]),
+        lsnn_train_lag_s=float(lsnn_raw["train_lag_ms"]) / 1000.0,
+        lgru_num_layers=int(lgru_raw["num_layers"]),
+        lgru_hidden_size=int(lgru_raw["hidden_size"]),
+        lgru_sequence_s=float(lgru_raw["sequence_s"]),
+        lgru_train_lag_s=float(lgru_raw["train_lag_ms"]) / 1000.0,
+        role=str(l_raw.get("role", "secondary")),
+        dtype=str(l_raw.get("dtype", "float32")),
+        batch_size=int(l_raw.get("batch_size", 32)),
+        max_epochs=int(l_raw.get("max_epochs", 30)),
+        early_stopping_patience=int(l_raw.get("early_stopping_patience", 5)),
+        max_wall_minutes=float(l_raw.get("max_wall_minutes", 60.0)),
+    )
+
+    return ObserversConfig(
+        status=str(raw.get("status", "provisional")),
+        o2_lags_s=lags_s,
+        fitted_n_restarts=o2f_restarts,
+        o1f_n_restarts=o1f_restarts,
+        uea=uea_cfg,
+        circuits=circuits_cfg,
+        learned=learned_cfg,
     )
