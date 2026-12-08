@@ -26,6 +26,7 @@ from readsync.learned import (
     train_learned_observer,
 )
 from readsync.pipeline import run_e5_learned
+from readsync.plots import plot_f6_learned_observers
 from readsync.seeds import make_rngs
 from readsync.types import (
     Condition,
@@ -408,3 +409,9 @@ def test_run_e5_learned_smoke(tmp_path: Path) -> None:
     assert "mean_shift_from_init_ms" in rep["delay_inspection"]
     assert "pc4" in rep
     assert "condition_agnostic" in rep
+
+    pdf_out = tmp_path / "f6.pdf"
+    png_out = tmp_path / "f6.png"
+    plot_f6_learned_observers(e5_p, pdf_out, output_png=png_out)
+    assert pdf_out.stat().st_size > 1000
+    assert png_out.stat().st_size > 1000

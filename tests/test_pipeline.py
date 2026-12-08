@@ -29,6 +29,13 @@ from readsync.pipeline import (
     run_e4_circuits,
     run_e6_robustness,
 )
+from readsync.plots import (
+    plot_f1_schematic,
+    plot_f2_theory_vs_simulation,
+    plot_f3_readability_map,
+    plot_f4_gap_decomposition,
+    plot_f5_circuit_tradeoff,
+)
 from readsync.seeds import make_rngs
 from readsync.types import (
     Condition,
@@ -244,9 +251,26 @@ def test_pipeline_end_to_end_smoke_and_aggregation(tmp_path: Path) -> None:
         < power["calibration_precision"][0]["total_cal_time_s"]
     )
 
+    # Smoke-test publication figures F1-F5 from smoke Zarr outputs.
+    plot_f1_schematic(tmp_path / "f1.pdf", output_png=tmp_path / "f1.png")
+    plot_f2_theory_vs_simulation(e1_p, e2_p, tmp_path / "f2.pdf", output_png=tmp_path / "f2.png")
+    plot_f3_readability_map(e2_p, tmp_path / "f3.pdf", output_png=tmp_path / "f3.png")
+    plot_f4_gap_decomposition(e2_p, e3_p, tmp_path / "f4.pdf", output_png=tmp_path / "f4.png")
+    plot_f5_circuit_tradeoff(e4_p, tmp_path / "f5.pdf", output_png=tmp_path / "f5.png")
+    for tag in ("f1", "f2", "f3", "f4", "f5"):
+        assert (tmp_path / f"{tag}.pdf").stat().st_size > 1000
+        assert (tmp_path / f"{tag}.png").stat().st_size > 1000
+
 
 def test_snakemake_pilot_and_confirmatory_dry_run() -> None:
-    for target in ("pilot", "confirmatory"):
+    for target in (
+        "all",
+        "pilot",
+        "confirmatory",
+        "confirmatory_with_e5",
+        "realdata_partA",
+        "realdata_partB",
+    ):
         proc = subprocess.run(
             ["snakemake", "--snakefile", "workflow/Snakefile", "--dry-run", "--cores", "1", target],
             cwd=REPO_ROOT,
@@ -254,7 +278,7 @@ def test_snakemake_pilot_and_confirmatory_dry_run() -> None:
             text=True,
             check=False,
         )
-        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert proc.returncode == 0, f"target={target}:\n{proc.stdout}\n{proc.stderr}"
 
 
 def test_chunked_observer_scoring_matches_exact() -> None:

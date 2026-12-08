@@ -10,20 +10,49 @@ PILOT_GRID_CONFIG = config.get("pilot_grid_config", "config/grids/pilot.yaml")
 CONFIRMATORY_GRID_CONFIG = config.get("confirmatory_grid_config", "config/grids/confirmatory.yaml")
 OBSERVERS_CONFIG = config.get("observers_config", "config/observers.yaml")
 WORKERS = int(config.get("workers", 2))
+E5_DEVICE = config.get("e5_device", "auto")
+
 _RD_YAML = yaml.safe_load(Path(REALDATA_CONFIG).read_text(encoding="utf-8"))
 PART_A_SESSION = config.get("part_a_session", _RD_YAML["splits"]["part_a_sessions"][0])
+PART_B_SESSION = config.get("part_b_session", _RD_YAML["splits"]["part_b_sessions"][0])
+PART_B_LOCKED = bool(_RD_YAML["splits"].get("part_b_locked", True))
 REALDATA_DIR = _RD_YAML["dataset"]["data_dir"]
 PART_A_DATA_DIR = f"{REALDATA_DIR}/{PART_A_SESSION}"
+PART_B_DATA_DIR = f"{REALDATA_DIR}/{PART_B_SESSION}"
 REALDATA_WORKERS = int(config.get("realdata_workers", _RD_YAML["analysis"].get("n_workers", 1)))
+
+_ALL_TARGETS = [
+    "figures/f1_schematic.pdf",
+    "figures/t1_inflation.pdf",
+    "figures/t2_delay_null.pdf",
+    "figures/t7_readability.pdf",
+    "results/realdata/partA_fit.zarr",
+    "results/realdata/partA_summary.json",
+    "figures/realdata_partA_params.pdf",
+    "figures/realdata_partA_ppc.pdf",
+    "results/confirmatory/summary.zarr",
+    "results/confirmatory/confirmatory_report.json",
+    "results/confirmatory/e5_learned.zarr",
+    "results/confirmatory/e5_report.json",
+    "figures/f2_theory_vs_sim.pdf",
+    "figures/f3_readability_map.pdf",
+    "figures/f4_gap_decomposition.pdf",
+    "figures/f5_circuit_tradeoff.pdf",
+    "figures/f6_learned_observers.pdf",
+]
+if not PART_B_LOCKED:
+    _ALL_TARGETS.extend(
+        [
+            "results/realdata/partB_eval.zarr",
+            "results/realdata/partB_summary.json",
+            "figures/f7_realdata.pdf",
+        ]
+    )
 
 
 rule all:
     input:
-        "figures/t1_inflation.pdf",
-        "figures/t2_delay_null.pdf",
-        "figures/t7_readability.pdf",
-        "figures/realdata_partA_params.pdf",
-        "figures/realdata_partA_ppc.pdf",
+        _ALL_TARGETS,
 
 
 rule pilot:
@@ -51,7 +80,7 @@ rule pilot_e2:
         zarr=directory("results/pilot/e2_readability.zarr"),
     threads: WORKERS
     shell:
-        '"{PYTHON}" -m readsync.pipeline run-block --block e2_readability --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {WORKERS}'
+        '"{PYTHON}" -m readsync.pipeline run-block --block e2_readability --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {threads}'
 
 
 rule pilot_e3:
@@ -62,7 +91,7 @@ rule pilot_e3:
         zarr=directory("results/pilot/e3_confound_lags.zarr"),
     threads: WORKERS
     shell:
-        '"{PYTHON}" -m readsync.pipeline run-block --block e3_confound_lags --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {WORKERS}'
+        '"{PYTHON}" -m readsync.pipeline run-block --block e3_confound_lags --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {threads}'
 
 
 rule pilot_e4:
@@ -73,7 +102,7 @@ rule pilot_e4:
         zarr=directory("results/pilot/e4_circuits.zarr"),
     threads: WORKERS
     shell:
-        '"{PYTHON}" -m readsync.pipeline run-block --block e4_circuits --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {WORKERS}'
+        '"{PYTHON}" -m readsync.pipeline run-block --block e4_circuits --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {threads}'
 
 
 rule pilot_e6:
@@ -84,7 +113,7 @@ rule pilot_e6:
         zarr=directory("results/pilot/e6_robustness.zarr"),
     threads: WORKERS
     shell:
-        '"{PYTHON}" -m readsync.pipeline run-block --block e6_robustness --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {WORKERS}'
+        '"{PYTHON}" -m readsync.pipeline run-block --block e6_robustness --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {threads}'
 
 
 rule pilot_aggregate:
@@ -108,6 +137,19 @@ rule confirmatory:
     input:
         "results/confirmatory/summary.zarr",
         "results/confirmatory/confirmatory_report.json",
+        "figures/f1_schematic.pdf",
+        "figures/f2_theory_vs_sim.pdf",
+        "figures/f3_readability_map.pdf",
+        "figures/f4_gap_decomposition.pdf",
+        "figures/f5_circuit_tradeoff.pdf",
+
+
+rule confirmatory_with_e5:
+    input:
+        rules.confirmatory.input,
+        "results/confirmatory/e5_learned.zarr",
+        "results/confirmatory/e5_report.json",
+        "figures/f6_learned_observers.pdf",
 
 
 rule confirmatory_e1:
@@ -129,7 +171,7 @@ rule confirmatory_e2:
         zarr=directory("results/confirmatory/e2_readability.zarr"),
     threads: WORKERS
     shell:
-        '"{PYTHON}" -m readsync.pipeline run-block --block e2_readability --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {WORKERS}'
+        '"{PYTHON}" -m readsync.pipeline run-block --block e2_readability --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {threads}'
 
 
 rule confirmatory_e3:
@@ -140,7 +182,7 @@ rule confirmatory_e3:
         zarr=directory("results/confirmatory/e3_confound_lags.zarr"),
     threads: WORKERS
     shell:
-        '"{PYTHON}" -m readsync.pipeline run-block --block e3_confound_lags --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {WORKERS}'
+        '"{PYTHON}" -m readsync.pipeline run-block --block e3_confound_lags --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {threads}'
 
 
 rule confirmatory_e4:
@@ -151,7 +193,23 @@ rule confirmatory_e4:
         zarr=directory("results/confirmatory/e4_circuits.zarr"),
     threads: WORKERS
     shell:
-        '"{PYTHON}" -m readsync.pipeline run-block --block e4_circuits --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {WORKERS}'
+        '"{PYTHON}" -m readsync.pipeline run-block --block e4_circuits --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {threads}'
+
+
+rule confirmatory_e5:
+    input:
+        grid=CONFIRMATORY_GRID_CONFIG,
+        obs=OBSERVERS_CONFIG,
+        e2=rules.confirmatory_e2.output.zarr,
+    output:
+        zarr=directory("results/confirmatory/e5_learned.zarr"),
+        report="results/confirmatory/e5_report.json",
+        checkpoints=directory("results/confirmatory/e5_checkpoints"),
+    threads: WORKERS
+    resources:
+        gpu=1,
+    shell:
+        '"{PYTHON}" -m readsync.pipeline run-block --block e5_learned --grid-config {input.grid} --observers-config {input.obs} --e2-zarr {input.e2} --output {output.zarr} --report-json {output.report} --checkpoint-dir {output.checkpoints} --device {E5_DEVICE} --workers {threads}'
 
 
 rule confirmatory_e6:
@@ -162,7 +220,7 @@ rule confirmatory_e6:
         zarr=directory("results/confirmatory/e6_robustness.zarr"),
     threads: WORKERS
     shell:
-        '"{PYTHON}" -m readsync.pipeline run-block --block e6_robustness --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {WORKERS}'
+        '"{PYTHON}" -m readsync.pipeline run-block --block e6_robustness --grid-config {input.grid} --observers-config {input.obs} --output {output.zarr} --workers {threads}'
 
 
 rule confirmatory_aggregate:
@@ -219,6 +277,123 @@ rule partA_fit:
     threads: REALDATA_WORKERS
     shell:
         '"{PYTHON}" -m readsync.realdata parta-fit --config {input.cfg} --extracted {input.extracted} --output {output.zarr} --summary-json {output.summary}'
+
+
+rule realdata_partB:
+    input:
+        "results/realdata/partB_eval.zarr",
+        "results/realdata/partB_summary.json",
+        "figures/f7_realdata.pdf",
+
+
+rule fetch_partB:
+    input:
+        cfg=REALDATA_CONFIG,
+    output:
+        manifest=f"{PART_B_DATA_DIR}/manifest.json",
+    shell:
+        '"{PYTHON}" -m readsync.realdata fetch --config {input.cfg} --session {PART_B_SESSION} --allow-part-b'
+
+
+rule extract_partB:
+    input:
+        cfg=REALDATA_CONFIG,
+        manifest=rules.fetch_partB.output.manifest,
+    output:
+        zarr=directory("results/realdata/partB_extracted.zarr"),
+    shell:
+        '"{PYTHON}" -m readsync.realdata extract --config {input.cfg} --session {PART_B_SESSION} --output {output.zarr} --allow-part-b'
+
+
+rule partB_eval:
+    input:
+        cfg=REALDATA_CONFIG,
+        grid=CONFIRMATORY_GRID_CONFIG,
+        obs=OBSERVERS_CONFIG,
+        extracted=rules.extract_partB.output.zarr,
+    output:
+        zarr=directory("results/realdata/partB_eval.zarr"),
+        summary="results/realdata/partB_summary.json",
+    threads: REALDATA_WORKERS
+    shell:
+        '"{PYTHON}" -m readsync.realdata partb-eval --config {input.cfg} --grid-config {input.grid} --observers-config {input.obs} --extracted {input.extracted} --output {output.zarr} --summary-json {output.summary} --allow-part-b'
+
+
+rule figure_f1:
+    output:
+        pdf="figures/f1_schematic.pdf",
+        png="figures/f1_schematic.png",
+    shell:
+        '"{PYTHON}" -m readsync.plots f1 --pdf {output.pdf} --png {output.png}'
+
+
+rule figure_confirmatory_f2:
+    input:
+        gate=rules.confirmatory_aggregate.output.zarr,
+        e1=rules.confirmatory_e1.output.zarr,
+        e2=rules.confirmatory_e2.output.zarr,
+    output:
+        pdf="figures/f2_theory_vs_sim.pdf",
+        png="figures/f2_theory_vs_sim.png",
+    shell:
+        '"{PYTHON}" -m readsync.plots f2 --e1-zarr {input.e1} --e2-zarr {input.e2} --pdf {output.pdf} --png {output.png}'
+
+
+rule figure_confirmatory_f3:
+    input:
+        gate=rules.confirmatory_aggregate.output.zarr,
+        e2=rules.confirmatory_e2.output.zarr,
+    output:
+        pdf="figures/f3_readability_map.pdf",
+        png="figures/f3_readability_map.png",
+    shell:
+        '"{PYTHON}" -m readsync.plots f3 --e2-zarr {input.e2} --pdf {output.pdf} --png {output.png}'
+
+
+rule figure_confirmatory_f4:
+    input:
+        gate=rules.confirmatory_aggregate.output.zarr,
+        e2=rules.confirmatory_e2.output.zarr,
+        e3=rules.confirmatory_e3.output.zarr,
+    output:
+        pdf="figures/f4_gap_decomposition.pdf",
+        png="figures/f4_gap_decomposition.png",
+    shell:
+        '"{PYTHON}" -m readsync.plots f4 --e2-zarr {input.e2} --e3-zarr {input.e3} --pdf {output.pdf} --png {output.png}'
+
+
+rule figure_confirmatory_f5:
+    input:
+        gate=rules.confirmatory_aggregate.output.zarr,
+        e4=rules.confirmatory_e4.output.zarr,
+    output:
+        pdf="figures/f5_circuit_tradeoff.pdf",
+        png="figures/f5_circuit_tradeoff.png",
+    shell:
+        '"{PYTHON}" -m readsync.plots f5 --e4-zarr {input.e4} --pdf {output.pdf} --png {output.png}'
+
+
+rule figure_confirmatory_f6:
+    input:
+        gate=rules.confirmatory_aggregate.output.zarr,
+        e5=rules.confirmatory_e5.output.zarr,
+        e2=rules.confirmatory_e2.output.zarr,
+    output:
+        pdf="figures/f6_learned_observers.pdf",
+        png="figures/f6_learned_observers.png",
+    shell:
+        '"{PYTHON}" -m readsync.plots f6 --e5-zarr {input.e5} --e2-zarr {input.e2} --pdf {output.pdf} --png {output.png}'
+
+
+rule figure_realdata_f7:
+    input:
+        parta=rules.partA_fit.output.zarr,
+        partb=rules.partB_eval.output.zarr,
+    output:
+        pdf="figures/f7_realdata.pdf",
+        png="figures/f7_realdata.png",
+    shell:
+        '"{PYTHON}" -m readsync.plots f7 --parta-zarr {input.parta} --partb-zarr {input.partb} --pdf {output.pdf} --png {output.png}'
 
 
 rule figure_realdata_partA_params:

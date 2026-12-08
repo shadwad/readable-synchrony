@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 
 import matplotlib
@@ -32,6 +33,8 @@ from readsync.theory import (
 from readsync.types import Condition, GenParams
 
 matplotlib.use("Agg")
+import matplotlib.lines as mlines  # noqa: E402
+import matplotlib.patches as mpatches  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 
 
@@ -41,7 +44,7 @@ def _boot_mean_err95(values: np.ndarray, *, seed: int = 0) -> tuple[float, float
     finite = arr[np.isfinite(arr)]
     if finite.size == 0:
         return float("nan"), float("nan"), float("nan")
-    if finite.size == 1:
+    if finite.size == 1 or float(np.std(finite)) == 0.0:
         val = float(finite[0])
         return val, 0.0, 0.0
     ci = bootstrap_ci(finite, confidence=0.95, n_resamples=2000, rng=np.random.default_rng(seed))
@@ -69,7 +72,7 @@ def _save_fig(fig: plt.Figure, output_pdf: Path, output_png: Path | None) -> Non
     fig.savefig(output_pdf, bbox_inches="tight")
     if output_png is not None:
         output_png.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(output_png, bbox_inches="tight")
+        fig.savefig(output_png, bbox_inches="tight", dpi=200)
     plt.close(fig)
 
 
@@ -1233,11 +1236,1353 @@ def plot_realdata_parta_ppc(
     _save_fig(fig, output_pdf, output_png)
 
 
+def _draw_box(
+    ax: plt.Axes,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    text: str,
+    *,
+    facecolor: str,
+    edgecolor: str = "#333333",
+    fontsize: float = 8.0,
+    fontweight: str = "normal",
+) -> tuple[float, float]:
+    box = mpatches.FancyBboxPatch(
+        (x, y),
+        w,
+        h,
+        boxstyle="round,pad=0.10,rounding_size=0.18",
+        facecolor=facecolor,
+        edgecolor=edgecolor,
+        linewidth=1.2,
+    )
+    ax.add_patch(box)
+    ax.text(
+        x + w / 2.0,
+        y + h / 2.0,
+        text,
+        ha="center",
+        va="center",
+        fontsize=fontsize,
+        fontweight=fontweight,
+        color="#111111",
+    )
+    return x + w / 2.0, y + h / 2.0
+
+
+def _draw_arrow(
+    ax: plt.Axes,
+    xy_start: tuple[float, float],
+    xy_end: tuple[float, float],
+    *,
+    color: str = "#333333",
+    label: str = "",
+    label_offset: tuple[float, float] = (0.0, 0.0),
+    style: str = "->",
+) -> None:
+    arr = mpatches.FancyArrowPatch(
+        xy_start,
+        xy_end,
+        arrowstyle=style,
+        mutation_scale=11,
+        linewidth=1.25,
+        color=color,
+    )
+    ax.add_patch(arr)
+    if label:
+        mx = 0.5 * (xy_start[0] + xy_end[0]) + label_offset[0]
+        my = 0.5 * (xy_start[1] + xy_end[1]) + label_offset[1]
+        ax.text(
+            mx,
+            my,
+            label,
+            ha="center",
+            va="center",
+            fontsize=7.5,
+            color=color,
+            bbox={"boxstyle": "round,pad=0.12", "facecolor": "white", "alpha": 0.85, "ec": "none"},
+        )
+
+
+def plot_f1_schematic(output_pdf: Path, *, output_png: Path | None = None) -> None:
+    """Plot F1 schematic: generative model, observer hierarchy with all gaps, and C-S circuit."""
+    _apply_style()
+    fig, axes = plt.subplots(1, 3, figsize=(16.2, 4.9), dpi=200)
+    for ax in axes:
+        ax.set_xlim(0.0, 10.0)
+        ax.set_ylim(0.0, 10.0)
+        ax.axis("off")
+
+    # Panel A: Coupled HMM-MIP Generative Model (marginal rate invariance explicit).
+    ax = axes[0]
+    ax.set_title("A. Generative model (HMM-MIP)", pad=8, fontweight="bold")
+    _draw_box(
+        ax,
+        0.5,
+        7.3,
+        3.9,
+        1.8,
+        "Global gain $Z_t \\in \\{0,1\\}$\n$\\mathrm{CV}_g,\\; \\tau_g$",
+        facecolor="#deebf7",
+        edgecolor="#2171b5",
+    )
+    _draw_box(
+        ax,
+        5.5,
+        7.3,
+        4.0,
+        1.8,
+        "Synchrony state $S_t \\in \\{0,1\\}$\n$a, b \\;(\\tau_S)$",
+        facecolor="#fee0d2",
+        edgecolor="#cb181d",
+    )
+    _draw_box(
+        ax,
+        5.5,
+        4.3,
+        4.0,
+        1.6,
+        "Coincidence event $E_t$\nrate $\\nu$, prob $\\phi$",
+        facecolor="#fdd0a2",
+        edgecolor="#d95f02",
+    )
+    _draw_box(
+        ax,
+        0.9,
+        0.9,
+        8.2,
+        2.1,
+        "Rate-compensated spike trains $x_{1:N, t}$\n"
+        "$\\lambda_i^{\\mathrm{bg}}(Z_t, S_t) = \\bar{\\lambda}_i g_{Z_t} - \\nu\\phi S_t$\n"
+        "(marginal rate $\\bar{\\lambda}_i g_{Z_t}$ invariant to $S_t$)",
+        facecolor="#e5f5e0",
+        edgecolor="#238b45",
+        fontsize=7.6,
+    )
+    _draw_arrow(
+        ax, (7.5, 7.20), (7.5, 6.00), color="#cb181d", label="$S_t=1$", label_offset=(0.95, 0.0)
+    )
+    _draw_arrow(
+        ax, (2.45, 7.20), (3.25, 3.10), color="#2171b5", label="bg rate", label_offset=(-0.95, 0.15)
+    )
+    _draw_arrow(
+        ax, (7.5, 4.20), (6.65, 3.10), color="#d95f02", label="sync", label_offset=(0.75, 0.05)
+    )
+
+    # Panel B: Observer Ladder & Complete Gap Decomposition (Delta_H, Delta_K, Delta_I, DBU).
+    ax = axes[1]
+    ax.set_title("B. Observer ladder & gap decomposition", pad=8, fontweight="bold")
+    ladder = [
+        (8.35, "O1 (hindsight smoother; non-causal)", "#e0ecf4", "#7570b3"),
+        (6.85, "O2* (causal oracle-rate Bayes)", "#d9f0d3", "#238b45"),
+        (5.35, "O2 (causal Bayes) & O2-L(L)", "#ccece6", "#1b9e77"),
+        (3.85, "C-G / C-SG / C-S (SRM circuits)", "#fde0dd", "#d95f02"),
+        (2.35, "L-GRU / L-SNN (secondary learned)", "#f0f0f0", "#525252"),
+        (0.75, "UEA (trial-averaged analyst)", "#fff7bc", "#b2182b"),
+    ]
+    for y_pos, lbl, fc, ec in ladder:
+        _draw_box(ax, 1.55, y_pos, 5.75, 0.98, lbl, facecolor=fc, edgecolor=ec, fontsize=7.6)
+
+    # Delta_K between O2* and O2; Delta_H between O1 and O2; Delta_I between O2 and circuits.
+    _draw_arrow(ax, (7.65, 7.34), (7.65, 5.84), color="#238b45", style="<->")
+    ax.text(8.18, 6.59, r"$\Delta_K$", ha="center", va="center", fontsize=8.5, color="#238b45")
+    _draw_arrow(ax, (8.95, 8.84), (8.95, 5.84), color="#7570b3", style="<->")
+    ax.text(9.50, 7.34, r"$\Delta_H$", ha="center", va="center", fontsize=8.5, color="#7570b3")
+    _draw_arrow(ax, (7.65, 5.65), (7.65, 4.34), color="#d95f02", style="<->")
+    ax.text(8.22, 4.98, r"$\Delta_I$", ha="center", va="center", fontsize=8.5, color="#d95f02")
+    _draw_arrow(ax, (0.95, 5.84), (0.95, 1.24), color="#b2182b", style="<->")
+    ax.text(0.42, 3.55, "DBU\nmap", ha="center", va="center", fontsize=7.5, color="#b2182b")
+
+    # Panel C: C-S Delay-Line Null Circuit (clean label spacing + explicit -c_0 offset).
+    ax = axes[2]
+    ax.set_title("C. C-S delay-line null circuit", pad=8, fontweight="bold")
+    _draw_box(
+        ax,
+        0.25,
+        4.1,
+        1.95,
+        1.8,
+        "Inputs\n$x_{1:N, t}$",
+        facecolor="#e5f5e0",
+        edgecolor="#238b45",
+        fontsize=7.8,
+    )
+    _draw_box(
+        ax,
+        3.25,
+        6.55,
+        2.65,
+        1.85,
+        "Detector $D$\n$\\tau_\\epsilon \\approx 1.5$ ms\n$y_D(t)$",
+        facecolor="#fee0d2",
+        edgecolor="#d95f02",
+        fontsize=7.6,
+    )
+    _draw_box(
+        ax,
+        3.25,
+        1.60,
+        2.65,
+        2.05,
+        "Null $\\tilde{D}_{1:M}$\ndelays $\\delta\\pi_m(i)$\n$y_{\\tilde{D}, m}(t)$",
+        facecolor="#deebf7",
+        edgecolor="#2171b5",
+        fontsize=7.6,
+    )
+    _draw_box(
+        ax,
+        6.95,
+        3.45,
+        2.85,
+        3.10,
+        "Output $O$\nbaseline $-c_0$\n$[u_{\\mathrm{floor}}, u_{\\mathrm{ceil}}]$\n"
+        "$\\tau_O, \\vartheta_O, \\eta_O$",
+        facecolor="#e0ecf4",
+        edgecolor="#1b9e77",
+        fontsize=7.5,
+    )
+    _draw_arrow(ax, (2.30, 5.45), (3.15, 7.35), color="#d95f02")
+    _draw_arrow(
+        ax,
+        (2.30, 4.55),
+        (3.15, 2.75),
+        color="#2171b5",
+        label="stagger",
+        label_offset=(-0.62, -0.58),
+    )
+    _draw_arrow(
+        ax,
+        (6.00, 7.35),
+        (6.85, 5.75),
+        color="#d95f02",
+        label="$+w_+$",
+        label_offset=(0.55, 0.48),
+    )
+    _draw_arrow(
+        ax,
+        (6.00, 2.65),
+        (6.85, 4.25),
+        color="#2171b5",
+        label="$-w_-/M$",
+        label_offset=(0.68, -0.52),
+    )
+
+    fig.suptitle(
+        "F1. Generative model, observer hierarchy, and biophysical circuit schematic",
+        fontsize=11,
+        y=1.02,
+    )
+    _save_fig(fig, output_pdf, output_png)
+
+
+def plot_f2_theory_vs_simulation(
+    e1_zarr: Path,
+    e2_zarr: Path,
+    output_pdf: Path,
+    *,
+    output_png: Path | None = None,
+) -> None:
+    """Plot F2 theory vs simulation (T1 inflation, T2 delay null/jitter, T7 readability)."""
+    _apply_style()
+    e1 = load_results_zarr(e1_zarr)
+    e2 = load_results_zarr(e2_zarr)
+
+    fig, axes = plt.subplots(1, 3, figsize=(15.4, 4.4), dpi=200)
+
+    # Panel A: T1 N-way coincidence inflation across CV_g (log scale when range > 3x).
+    ax = axes[0]
+    t1_n = np.asarray(e1.coords["t1_n"].values, dtype=np.int64)
+    cv_vals = np.asarray(e1.coords["cv_g"].values, dtype=np.float64)
+    t1_pred = np.asarray(e1["t1_pred_nway_inflation"].values, dtype=np.float64)
+    t1_emp = np.asarray(e1["t1_emp_nway_inflation"].values, dtype=np.float64)
+    colors = ["#1b9e77", "#d95f02", "#7570b3", "#e7298a"]
+    for ni, n_val in enumerate(t1_n):
+        c = colors[ni % len(colors)]
+        ax.plot(cv_vals, t1_pred[ni], color=c, lw=1.8, label=f"$N={int(n_val)}$ theory (T1)")
+        means, lo_e, hi_e = [], [], []
+        for ci in range(len(cv_vals)):
+            m, lo, hi = _boot_mean_err95(t1_emp[ni, ci], seed=10 + ni * 7 + ci)
+            means.append(m)
+            lo_e.append(lo)
+            hi_e.append(hi)
+        ax.errorbar(
+            cv_vals,
+            means,
+            yerr=[lo_e, hi_e],
+            fmt="o",
+            color=c,
+            markersize=4.5,
+            capsize=3,
+            linestyle="none",
+        )
+    if np.nanmax(t1_pred) > 3.0 and np.nanmin(t1_pred) > 0.0:
+        ax.set_yscale("log")
+    handles, labels = ax.get_legend_handles_labels()
+    handles.append(
+        mlines.Line2D(
+            [], [], color="#333333", marker="o", linestyle="none", markersize=4.5,
+            label="Empirical (95% CI)",
+        )
+    )
+    ax.set_xlabel(r"Gain variability $\mathrm{CV}_g$")
+    ax.set_ylabel("Coincidence inflation factor")
+    ax.set_title("A. T1 chance coincidence inflation")
+    ax.grid(True, alpha=0.25, linestyle="--")
+    ax.legend(
+        handles=handles, frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd"
+    )
+
+    # Panel B: T2 delay-line null rate vs delta_ms and empirical + theoretical jitter contamination.
+    ax = axes[1]
+    deltas = np.asarray(e1.coords["delta_ms"].values, dtype=np.float64)
+    t2_pred = np.asarray(e1["t2_pred_null_rate_hz"].values, dtype=np.float64)
+    t2_emp = np.asarray(e1["t2_emp_null_rate_hz"].values, dtype=np.float64)
+    ax.plot(deltas, t2_pred, color="#1f77b4", lw=2.0, label="T2 null rate (theory)")
+    means, lo_e, hi_e = [], [], []
+    for di in range(len(deltas)):
+        m, lo, hi = _boot_mean_err95(t2_emp[di], seed=20 + di)
+        means.append(m)
+        lo_e.append(lo)
+        hi_e.append(hi)
+    ax.errorbar(
+        deltas,
+        means,
+        yerr=[lo_e, hi_e],
+        fmt="o",
+        color="#1f77b4",
+        markersize=4.5,
+        capsize=3,
+        linestyle="none",
+        label="Null rate (empirical, 95% CI)",
+    )
+    ax_r = ax.twinx()
+    ax_r.spines["right"].set_visible(True)
+    sigmas = np.asarray(e1.coords["jitter_sigma_ms"].values, dtype=np.float64)
+    contam_pred = np.asarray(e1["t2_pred_contam"].values, dtype=np.float64)
+    if len(sigmas) > 0:
+        si = len(sigmas) - 1
+        ax_r.plot(
+            deltas,
+            contam_pred[si],
+            color="#d95f02",
+            ls="--",
+            lw=1.7,
+            label=f"T2 leak ($\\sigma_j={sigmas[si]:g}$ ms)",
+        )
+        if "t2_emp_contam" in e1:
+            c_emp = np.asarray(e1["t2_emp_contam"].values[si], dtype=np.float64)
+            c_m, c_lo, c_hi = [], [], []
+            for di in range(len(deltas)):
+                m, lo, hi = _boot_mean_err95(c_emp[di], seed=30 + di)
+                c_m.append(m)
+                c_lo.append(lo)
+                c_hi.append(hi)
+            ax_r.errorbar(
+                deltas,
+                c_m,
+                yerr=[c_lo, c_hi],
+                fmt="^",
+                color="#d95f02",
+                markersize=4.2,
+                capsize=2.5,
+                linestyle="none",
+                label="Empirical leak (95% CI)",
+            )
+        ax_r.set_ylabel("Null contamination fraction", color="#d95f02")
+        ax_r.tick_params(axis="y", colors="#d95f02")
+    ax.set_xlabel(r"Stagger delay $\delta$ (ms)")
+    ax.set_ylabel("Null coincidence rate (Hz)", color="#1f77b4")
+    ax.tick_params(axis="y", colors="#1f77b4")
+    ax.set_title("B. T2 delay-line bias & jitter contamination")
+    ax.grid(True, alpha=0.25, linestyle="--")
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax_r.get_legend_handles_labels()
+    ax.legend(
+        h1 + h2,
+        l1 + l2,
+        loc="upper right",
+        frameon=True,
+        facecolor="white",
+        framealpha=0.92,
+        edgecolor="#dddddd",
+        fontsize=7.3,
+    )
+
+    # Panel C: T7 predicted episode readability vs empirical O2 P_D with 95% CIs & realistic/stress.
+    ax = axes[2]
+    obs_e2 = [str(x) for x in e2.coords["observer"].values]
+    io2 = obs_e2.index("O2")
+    t7_ep = np.asarray(e2["t7_episode_pd"].values, dtype=np.float64)
+    o2_seeds = np.asarray(e2["p_d"].values, dtype=np.float64)[:, io2, :]
+    n_vals_c = np.asarray(e2["n_neurons"].values, dtype=np.float64)
+    cv_e2 = np.asarray(e2["cv_g"].values, dtype=np.float64)
+    real_m = cv_e2 <= 0.5 + 1e-12
+
+    o2_m = np.empty(len(t7_ep), dtype=np.float64)
+    o2_lo = np.empty(len(t7_ep), dtype=np.float64)
+    o2_hi = np.empty(len(t7_ep), dtype=np.float64)
+    for ci in range(len(t7_ep)):
+        o2_m[ci], o2_lo[ci], o2_hi[ci] = _boot_mean_err95(o2_seeds[ci], seed=40 + ci)
+
+    ax.errorbar(
+        t7_ep[real_m],
+        o2_m[real_m],
+        yerr=[o2_lo[real_m], o2_hi[real_m]],
+        fmt="none",
+        ecolor="#888888",
+        elinewidth=0.7,
+        alpha=0.55,
+        zorder=1,
+    )
+    sc = ax.scatter(
+        t7_ep[real_m],
+        o2_m[real_m],
+        c=n_vals_c[real_m],
+        cmap="viridis",
+        s=28,
+        alpha=0.85,
+        edgecolors="white",
+        linewidths=0.35,
+        zorder=3,
+        label=r"Realistic ($\mathrm{CV}_g \leq 0.5$, 95% CI)",
+    )
+    if np.any(~real_m):
+        ax.errorbar(
+            t7_ep[~real_m],
+            o2_m[~real_m],
+            yerr=[o2_lo[~real_m], o2_hi[~real_m]],
+            fmt="none",
+            ecolor="#aaaaaa",
+            elinewidth=0.6,
+            alpha=0.45,
+            zorder=1,
+        )
+        ax.scatter(
+            t7_ep[~real_m],
+            o2_m[~real_m],
+            marker="^",
+            facecolors="none",
+            edgecolors="#555555",
+            s=26,
+            alpha=0.8,
+            zorder=2,
+            label=r"Stress ($\mathrm{CV}_g > 0.5$)",
+        )
+    ax.plot([0.0, 1.0], [0.0, 1.0], color="#444444", ls="--", lw=1.2, label="Identity ($y=x$)")
+    ax.set_xlim(-0.02, 1.02)
+    ax.set_ylim(-0.02, 1.02)
+    ax.set_xlabel(r"T7 predicted single-episode $P_D$")
+    ax.set_ylabel(r"Empirical $\mathrm{O2}$ $P_D$")
+    ax.set_title("C. T7 readability bound vs simulation")
+    ax.grid(True, alpha=0.25, linestyle="--")
+    fig.colorbar(sc, ax=ax, label="Assembly size $N$", shrink=0.85)
+    ax.legend(
+        loc="upper left",
+        frameon=True,
+        facecolor="white",
+        framealpha=0.92,
+        edgecolor="#dddddd",
+        fontsize=7.3,
+    )
+
+    fig.suptitle(f"F2. Theory vs simulation ({e2.attrs.get('phase', 'eval')})", fontsize=11, y=1.02)
+    _save_fig(fig, output_pdf, output_png)
+
+
+def plot_f3_readability_map(
+    e2_zarr: Path,
+    output_pdf: Path,
+    *,
+    output_png: Path | None = None,
+    uea_power_threshold: float = 0.8,
+    unreadable_pd_threshold: float = 0.5,
+) -> None:
+    """Plot F3 detectable-but-unreadable map: UEA power vs O2 P_D across (N, phi, nu)."""
+    _apply_style()
+    e2 = load_results_zarr(e2_zarr)
+    obs_e2 = [str(x) for x in e2.coords["observer"].values]
+    io1, io2 = obs_e2.index("O1"), obs_e2.index("O2")
+    pd_arr = np.asarray(e2["p_d"].values, dtype=np.float64)
+    o2_pd = np.nanmean(pd_arr[:, io2, :], axis=-1)
+
+    # Explicit coordinate lookup for UEA (trial-by-trial, 1 ms, max trial count).
+    uea_methods = [str(m) for m in e2.coords["uea_method"].values]
+    idx_m = (
+        uea_methods.index("analytic_trial_by_trial")
+        if "analytic_trial_by_trial" in uea_methods
+        else 0
+    )
+    bws = np.asarray(e2.coords["bin_width_ms"].values, dtype=np.float64)
+    idx_bw = int(np.argmin(np.abs(bws - 1.0)))
+    n_tr_arr = np.asarray(e2.coords["n_trials_uea"].values, dtype=np.int64)
+    idx_tr = int(np.argmax(n_tr_arr))
+    uea_seeds = np.asarray(e2["uea_power"].values, dtype=np.float64)[:, idx_m, idx_bw, idx_tr, :]
+    uea_pow = np.nanmean(uea_seeds, axis=-1)
+
+    n_neu = np.asarray(e2["n_neurons"].values, dtype=np.int64)
+    phi_vals = np.asarray(e2["phi"].values, dtype=np.float64)
+    nu_vals = np.asarray(e2["nu_hz"].values, dtype=np.float64)
+    cv_g = np.asarray(e2["cv_g"].values, dtype=np.float64)
+    real_mask = cv_g <= 0.5 + 1e-12
+
+    fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.5), dpi=200)
+
+    # Panel A: UEA power vs O2 P_D scatter with exact data-coordinate DBU shading.
+    ax = axes[0]
+    ax.fill_between(
+        [0.0, unreadable_pd_threshold],
+        uea_power_threshold,
+        1.05,
+        color="#fee0d2",
+        alpha=0.55,
+        label="Detectable-but-unreadable",
+    )
+    ax.axhline(uea_power_threshold, color="#b2182b", ls="--", lw=1.1)
+    ax.axvline(unreadable_pd_threshold, color="#b2182b", ls="--", lw=1.1)
+    sc = ax.scatter(
+        o2_pd[real_mask],
+        uea_pow[real_mask],
+        c=n_neu[real_mask],
+        cmap="plasma",
+        s=28,
+        alpha=0.82,
+        edgecolors="white",
+        linewidths=0.35,
+        label=r"Realistic ($\mathrm{CV}_g \leq 0.5$)",
+    )
+    if np.any(~real_mask):
+        ax.scatter(
+            o2_pd[~real_mask],
+            uea_pow[~real_mask],
+            marker="^",
+            facecolors="none",
+            edgecolors="#666666",
+            s=26,
+            alpha=0.75,
+            label=r"Stress ($\mathrm{CV}_g > 0.5$)",
+        )
+    dbu_cnt = int(
+        np.sum(real_mask & (uea_pow >= uea_power_threshold) & (o2_pd < unreadable_pd_threshold))
+    )
+    dbu_pct = 100.0 * dbu_cnt / max(1, int(np.sum(real_mask)))
+    ax.set_xlim(-0.02, 1.02)
+    ax.set_ylim(-0.02, 1.05)
+    ax.set_xlabel(r"Single-trial causal $\mathrm{O2}$ $P_D$")
+    ax.set_ylabel(f"Trial-averaged UEA power ({bws[idx_bw]:g} ms, $R={int(n_tr_arr[idx_tr])}$)")
+    ax.set_title(
+        f"A. Detectable-but-unreadable: {dbu_cnt}/{int(np.sum(real_mask))} ({dbu_pct:.1f}%)"
+    )
+    ax.grid(True, alpha=0.25, linestyle="--")
+    fig.colorbar(sc, ax=ax, label="Assembly size $N$", shrink=0.85)
+    ax.legend(
+        loc="lower right", frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd"
+    )
+
+    # Panel B: Assembly-size scaling of O2, O1, and UEA power with 95% bootstrap CIs across seeds.
+    ax = axes[1]
+    u_n = np.array(sorted(set(int(v) for v in n_neu)), dtype=np.int64)
+    for lbl, arr_cs, col, fmt, seed_base in [
+        (r"$\mathrm{O2}$ causal $P_D$", pd_arr[:, io2, :], "#1b9e77", "o-", 100),
+        (r"$\mathrm{O1}$ hindsight $P_D$", pd_arr[:, io1, :], "#7570b3", "s--", 200),
+        ("UEA power (1 ms)", uea_seeds, "#d95f02", "^-", 300),
+    ]:
+        ms, lo_e, hi_e = [], [], []
+        for ni, n_val in enumerate(u_n):
+            m_n = real_mask & (n_neu == n_val)
+            per_seed = np.nanmean(arr_cs[m_n], axis=0) if np.any(m_n) else np.array([np.nan])
+            est, lo, hi = _boot_mean_err95(per_seed, seed=seed_base + ni)
+            ms.append(est)
+            lo_e.append(lo)
+            hi_e.append(hi)
+        ax.errorbar(u_n, ms, yerr=[lo_e, hi_e], fmt=fmt, color=col, lw=1.8, capsize=3, label=lbl)
+    ax.axhline(unreadable_pd_threshold, color="#777777", ls=":", lw=1.0)
+    if len(u_n) > 1:
+        ax.set_xscale("log")
+        ax.set_xticks(u_n)
+        ax.set_xticklabels([str(int(n)) for n in u_n])
+    ax.set_ylim(-0.02, 1.05)
+    ax.set_xlabel("Assembly size $N$")
+    ax.set_ylabel("Mean probability / power (95% CI)")
+    ax.set_title("B. Readability vs UEA scaling with $N$")
+    ax.grid(True, alpha=0.25, linestyle="--")
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd")
+
+    # Panel C: Mean O2 P_D heatmap over (N, phi) at highest nu_hz so T7 boundary resolves.
+    ax = axes[2]
+    nu_hi = float(np.max(nu_vals))
+    nu_mask = real_mask & np.isclose(nu_vals, nu_hi)
+    u_phi = np.array(sorted(set(float(v) for v in phi_vals)), dtype=np.float64)
+    grid_o2 = np.full((len(u_phi), len(u_n)), np.nan, dtype=np.float64)
+    t7_ep = np.asarray(e2["t7_episode_pd"].values, dtype=np.float64)
+    grid_t7 = np.full((len(u_phi), len(u_n)), np.nan, dtype=np.float64)
+    for pi, ph in enumerate(u_phi):
+        for ni, n_val in enumerate(u_n):
+            m = nu_mask & (n_neu == n_val) & np.isclose(phi_vals, ph)
+            if np.any(m):
+                grid_o2[pi, ni] = float(np.nanmean(o2_pd[m]))
+                grid_t7[pi, ni] = float(np.nanmean(t7_ep[m]))
+    im = ax.imshow(grid_o2, origin="lower", aspect="auto", cmap="YlGnBu", vmin=0.0, vmax=1.0)
+    ax.set_xticks(range(len(u_n)))
+    ax.set_xticklabels([str(int(n)) for n in u_n])
+    ax.set_yticks(range(len(u_phi)))
+    ax.set_yticklabels([f"{ph:g}" for ph in u_phi])
+    for pi in range(len(u_phi)):
+        for ni in range(len(u_n)):
+            v = grid_o2[pi, ni]
+            if np.isfinite(v):
+                t7_ok = np.isfinite(grid_t7[pi, ni]) and grid_t7[pi, ni] >= unreadable_pd_threshold
+                marker = "*" if t7_ok else ""
+                ax.text(
+                    ni,
+                    pi,
+                    f"{v:.2f}{marker}",
+                    ha="center",
+                    va="center",
+                    color="white" if v > 0.55 else "#111111",
+                    fontsize=8,
+                )
+    # Overlay T7 contour boundary when grid spans the threshold cleanly.
+    if (
+        len(u_phi) >= 2
+        and len(u_n) >= 2
+        and np.any(np.isfinite(grid_t7))
+        and float(np.nanmin(grid_t7)) < unreadable_pd_threshold < float(np.nanmax(grid_t7))
+    ):
+        ax.contour(
+            np.arange(len(u_n)),
+            np.arange(len(u_phi)),
+            grid_t7,
+            levels=[unreadable_pd_threshold],
+            colors=["#cb181d"],
+            linewidths=1.8,
+            linestyles="--",
+        )
+    ax.set_xlabel("Assembly size $N$")
+    ax.set_ylabel(r"Participation probability $\phi$")
+    ax.set_title(
+        rf"C. Realistic $\mathrm{{O2}}$ $P_D$ ($\nu={nu_hi:g}$ Hz; "
+        rf"* T7 $\geq {unreadable_pd_threshold:g}$)"
+    )
+    fig.colorbar(im, ax=ax, label=r"Mean $\mathrm{O2}$ $P_D$", shrink=0.85)
+
+    phase_lbl = e2.attrs.get("phase", "eval")
+    fig.suptitle(f"F3. Detectable-but-unreadable atlas ({phase_lbl})", fontsize=11, y=1.02)
+    _save_fig(fig, output_pdf, output_png)
+
+
+def plot_f4_gap_decomposition(
+    e2_zarr: Path,
+    e3_zarr: Path,
+    output_pdf: Path,
+    *,
+    output_png: Path | None = None,
+    sesoi_pd: float = 0.05,
+) -> None:
+    """Plot F4 gap decomposition (Delta_H, Delta_K, Delta_I) vs confounds & lagged AUC."""
+    _apply_style()
+    e2 = load_results_zarr(e2_zarr)
+    e3 = load_results_zarr(e3_zarr)
+
+    fig, axes = plt.subplots(1, 3, figsize=(15.6, 4.5), dpi=200)
+
+    # Panel A: Gaps vs CV_g on E2 (including C-SG and explicit stress-tier shading).
+    ax = axes[0]
+    obs_e2 = [str(x) for x in e2.coords["observer"].values]
+    io1, io2, io2s = obs_e2.index("O1"), obs_e2.index("O2"), obs_e2.index("O2*")
+    pd2 = np.asarray(e2["p_d"].values, dtype=np.float64)
+    cv_vals = np.array(sorted(set(float(v) for v in e2["cv_g"].values)), dtype=np.float64)
+    cv_arr = np.asarray(e2["cv_g"].values, dtype=np.float64)
+
+    gap_specs: list[tuple[str, int, int, str, str]] = [
+        (r"$\Delta_H = \mathrm{O1} - \mathrm{O2}$", io1, io2, "#7570b3", "o-"),
+        (r"$\Delta_K = \mathrm{O2}^\ast - \mathrm{O2}$", io2s, io2, "#1b9e77", "s-"),
+    ]
+    for cname, lbl, col, fmt in [
+        ("C-S(derived,rate)", r"$\Delta_I(\mathrm{C\text{-}S})$", "#d95f02", "^-"),
+        ("C-G(derived,rate)", r"$\Delta_I(\mathrm{C\text{-}G})$", "#e7298a", "d-"),
+        ("C-SG(derived,rate)", r"$\Delta_I(\mathrm{C\text{-}SG})$", "#386cb0", "v-"),
+    ]:
+        if cname in obs_e2:
+            gap_specs.append((lbl, io2, obs_e2.index(cname), col, fmt))
+
+    ax.axhspan(
+        -sesoi_pd, sesoi_pd, color="#d9f0d3", alpha=0.55, label=f"SESOI ($\\pm{sesoi_pd:g}$)"
+    )
+    ax.axhline(0.0, color="#444444", lw=1.0, ls=":")
+    if np.any(cv_vals > 0.5):
+        ax.axvspan(0.5, float(np.max(cv_vals)) + 0.05, color="#f0f0f0", alpha=0.5, zorder=0)
+        ax.axvline(0.5, color="#555555", lw=1.0, ls="--")
+    for label, ia, ib, col, fmt in gap_specs:
+        means, lo_e, hi_e = [], [], []
+        for gi_c, cv_v in enumerate(cv_vals):
+            m_cv = np.isclose(cv_arr, cv_v)
+            per_seed = np.nanmean(pd2[m_cv, ia, :] - pd2[m_cv, ib, :], axis=0)
+            est, lo, hi = _boot_mean_err95(per_seed, seed=40 + ia * 5 + ib * 3 + gi_c)
+            means.append(est)
+            lo_e.append(lo)
+            hi_e.append(hi)
+        ax.errorbar(
+            cv_vals, means, yerr=[lo_e, hi_e], fmt=fmt, color=col, lw=1.6, capsize=3, label=label
+        )
+    ax.set_xlabel(r"Gain variability $\mathrm{CV}_g$ (shaded: stress $>0.5$)")
+    ax.set_ylabel(r"Detection probability gap $\Delta P_D$")
+    ax.set_title(r"A. Gap decomposition vs $\mathrm{CV}_g$")
+    ax.grid(True, alpha=0.25, linestyle="--")
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd", fontsize=7.2)
+
+    # Panel B: Timescale dependence vs tau_g on MATCHED E3 subset (eliminating Simpson's paradox).
+    ax = axes[1]
+    obs_e3 = [str(x) for x in e3.coords["observer"].values]
+    j_o1, j_o2, j_o2s = obs_e3.index("O1"), obs_e3.index("O2"), obs_e3.index("O2*")
+    pd3 = np.asarray(e3["p_d"].values, dtype=np.float64)
+    cv3 = np.asarray(e3["cv_g"].values, dtype=np.float64)
+    tg_arr = np.asarray(e3["tau_g_ms"].values, dtype=np.float64)
+    ts_arr = np.asarray(e3["tau_s_ms"].values, dtype=np.float64)
+    u_ts = sorted(set(float(v) for v in ts_arr))
+    ref_ts = 300.0 if any(math.isclose(v, 300.0) for v in u_ts) else float(np.median(ts_arr))
+
+    # Match to gain-modulated realistic conditions at reference tau_s across all tau_g values.
+    matched3 = (cv3 > 0.0) & (cv3 <= 0.5 + 1e-12) & np.isclose(ts_arr, ref_ts)
+    if not np.any(matched3):
+        matched3 = cv3 <= 0.5 + 1e-12
+    u_tg = np.array(sorted(set(float(v) for v in tg_arr[matched3])), dtype=np.float64)
+    for label, vals_3d, col, fmt, sbase in [
+        (r"$\mathrm{O2}$ $P_D$", pd3[:, j_o2, :], "#1b9e77", "o-", 60),
+        (
+            r"$\Delta_H = \mathrm{O1}-\mathrm{O2}$",
+            pd3[:, j_o1, :] - pd3[:, j_o2, :],
+            "#7570b3",
+            "s-",
+            80,
+        ),
+        (
+            r"$\Delta_K = \mathrm{O2}^\ast-\mathrm{O2}$",
+            pd3[:, j_o2s, :] - pd3[:, j_o2, :],
+            "#d95f02",
+            "^-",
+            100,
+        ),
+    ]:
+        means, lo_e, hi_e = [], [], []
+        for ti, tg_v in enumerate(u_tg):
+            m_t = matched3 & np.isclose(tg_arr, tg_v)
+            per_seed = np.nanmean(vals_3d[m_t], axis=0) if np.any(m_t) else np.array([np.nan])
+            est, lo, hi = _boot_mean_err95(per_seed, seed=sbase + ti)
+            means.append(est)
+            lo_e.append(lo)
+            hi_e.append(hi)
+        ax.errorbar(
+            u_tg, means, yerr=[lo_e, hi_e], fmt=fmt, color=col, lw=1.7, capsize=3, label=label
+        )
+    ax.axhline(0.0, color="#444444", lw=1.0, ls=":")
+    if len(u_tg) > 1:
+        ax.set_xscale("log")
+        ax.set_xticks(u_tg)
+        ax.set_xticklabels([f"{v:g}" for v in u_tg])
+    ax.set_xlabel(r"Gain correlation time $\tau_g$ (ms)")
+    ax.set_ylabel(rf"$P_D$ / gap ($0<\mathrm{{CV}}_g\leq 0.5, \tau_S={ref_ts:g}$ ms)")
+    ax.set_title(r"B. Matched timescale dependence ($\tau_g$)")
+    ax.grid(True, alpha=0.25, linestyle="--")
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd", fontsize=7.5)
+
+    # Panel C: Lagged AUC vs causal online P_D across lag ladder O2 -> O2-L(L) -> O1 with 95% CIs.
+    ax = axes[2]
+    auc3 = np.asarray(e3["auc_binwise"].values, dtype=np.float64)
+    lag_labels = [o for o in obs_e3 if o == "O2" or o.startswith("O2-L(") or o == "O1"]
+    order_pairs: list[tuple[float, str]] = []
+    for o in lag_labels:
+        if o == "O2":
+            order_pairs.append((0.0, o))
+        elif o == "O1":
+            order_pairs.append((math.inf, o))
+        else:
+            order_pairs.append((float(o[len("O2-L(") : -len("ms)")]), o))
+    order_pairs.sort()
+    x_pos = np.arange(len(order_pairs))
+    pd_m, pd_lo, pd_hi = [], [], []
+    auc_m, auc_lo, auc_hi = [], [], []
+    for li, (_, o) in enumerate(order_pairs):
+        oi = obs_e3.index(o)
+        m1, lo1, hi1 = _boot_mean_err95(np.nanmean(pd3[:, oi, :], axis=0), seed=120 + li)
+        m2, lo2, hi2 = _boot_mean_err95(np.nanmean(auc3[:, oi, :], axis=0), seed=150 + li)
+        pd_m.append(m1)
+        pd_lo.append(lo1)
+        pd_hi.append(hi1)
+        auc_m.append(m2)
+        auc_lo.append(lo2)
+        auc_hi.append(hi2)
+
+    eb1 = ax.errorbar(
+        x_pos, pd_m, yerr=[pd_lo, pd_hi], fmt="o-", color="#1b9e77", lw=1.9, capsize=3,
+        label=r"Online $P_D$ (FAR-matched, 95% CI)",
+    )
+    ax_r = ax.twinx()
+    ax_r.spines["right"].set_visible(True)
+    eb2 = ax_r.errorbar(
+        x_pos, auc_m, yerr=[auc_lo, auc_hi], fmt="s--", color="#d95f02", lw=1.9, capsize=3,
+        label="Binwise AUC (95% CI)",
+    )
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(
+        [o.replace("O2-L(", "").replace(")", "") for _, o in order_pairs], rotation=25
+    )
+    ax.set_xlabel("Observer lag $L$ (ms; O1 = hindsight)")
+    ax.set_ylabel(r"Mean online $P_D$", color="#1b9e77")
+    ax.tick_params(axis="y", colors="#1b9e77")
+    ax_r.set_ylabel("Mean binwise AUC", color="#d95f02")
+    ax_r.tick_params(axis="y", colors="#d95f02")
+    ax.set_title("C. Online detection vs binwise hindsight AUC")
+    ax.grid(True, alpha=0.25, linestyle="--")
+    ax.legend(
+        [eb1, eb2],
+        [r"Online $P_D$ (FAR-matched)", "Binwise AUC"],
+        loc="center left",
+        frameon=True,
+        facecolor="white",
+        framealpha=0.92,
+        edgecolor="#dddddd",
+        fontsize=7.5,
+    )
+
+    phase_lbl = e2.attrs.get("phase", "eval")
+    fig.suptitle(f"F4. Gap decomposition & causal latency ({phase_lbl})", fontsize=11, y=1.02)
+    _save_fig(fig, output_pdf, output_png)
+
+
+def plot_f5_circuit_tradeoff(
+    e4_zarr: Path,
+    output_pdf: Path,
+    *,
+    output_png: Path | None = None,
+) -> None:
+    """Plot F5 circuit trade-offs: derived vs tuned, rate vs spiking, stagger+T2, & T4 bounds."""
+    _apply_style()
+    e4 = load_results_zarr(e4_zarr)
+
+    fig, axes = plt.subplots(1, 3, figsize=(15.6, 4.5), dpi=200)
+
+    # Panel A: Derived vs tuned & rate vs spiking P_D comparison with 95% bootstrap CIs.
+    ax = axes[0]
+    obs_e4 = [str(x) for x in e4.coords["observer"].values]
+    pd4 = np.asarray(e4["p_d"].values, dtype=np.float64)
+    o2_per_seed = np.nanmean(pd4[:, obs_e4.index("O2"), :], axis=0)
+    o2_mean, o2_lo, o2_hi = _boot_mean_err95(o2_per_seed, seed=200)
+    ax.axhspan(o2_mean - o2_lo, o2_mean + o2_hi, color="#1b9e77", alpha=0.14)
+    ax.axhline(o2_mean, color="#1b9e77", ls="--", lw=1.6, label=f"$\\mathrm{{O2}}$ ({o2_mean:.3f})")
+
+    fams = ["C-S", "C-G", "C-SG"]
+    variants = [
+        ("derived,rate", "#386cb0", "Derived (rate)"),
+        ("tuned,rate", "#7fc97f", "Tuned (rate)"),
+        ("derived,spiking", "#fdc086", "Derived (spiking)"),
+        ("tuned,spiking", "#f0027f", "Tuned (spiking)"),
+    ]
+    x_base = np.arange(len(fams))
+    width = 0.19
+    max_bar = o2_mean
+    for vi, (vtag, col, vlabel) in enumerate(variants):
+        vals, lo_e, hi_e = [], [], []
+        for fi, fam in enumerate(fams):
+            oname = f"{fam}({vtag})"
+            if oname in obs_e4:
+                per_seed = np.nanmean(pd4[:, obs_e4.index(oname), :], axis=0)
+                est, lo, hi = _boot_mean_err95(per_seed, seed=210 + vi * 7 + fi)
+                max_bar = max(max_bar, est + hi)
+            else:
+                est, lo, hi = np.nan, 0.0, 0.0
+            vals.append(est)
+            lo_e.append(lo)
+            hi_e.append(hi)
+        ax.bar(
+            x_base + (vi - 1.5) * width,
+            vals,
+            yerr=[lo_e, hi_e],
+            capsize=2.5,
+            width=width,
+            color=col,
+            edgecolor="white",
+            label=vlabel,
+        )
+    ax.set_xticks(x_base)
+    ax.set_xticklabels(fams)
+    ax.set_ylim(0.0, min(1.05, max(0.65, max_bar + 0.12)))
+    ax.set_ylabel(r"Mean $P_D$ (95% CI)")
+    ax.set_title("A. Derived vs tuned & rate vs spiking")
+    ax.grid(True, axis="y", alpha=0.25, linestyle="--")
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd", fontsize=7.3)
+
+    # Panel B: Stagger delay sweep at fixed (tau_g, jitter > 0) with 95% CIs + T2 contamination.
+    ax = axes[1]
+    sp_pd = np.asarray(e4["stagger_p_d"].values, dtype=np.float64)
+    tg_st = np.asarray(e4.coords["stagger_tau_g_ms"].values, dtype=np.float64)
+    jit_st = np.asarray(e4.coords["stagger_jitter_ms"].values, dtype=np.float64)
+    deltas = np.asarray(e4.coords["stagger_delta_ms"].values, dtype=np.float64)
+    groups = [str(g) for g in e4.coords["stagger_group"].values]
+    # Select reference tau_g (~100 ms) and primary non-zero jitter slice instead of pooling.
+    ti = int(np.argmin(np.abs(tg_st - 100.0)))
+    ji = int(np.argmax(jit_st))
+
+    g_colors = {"auto": "#1b9e77", "grouped_2": "#7570b3", "full": "#d95f02"}
+    for gi, glabel in enumerate(groups):
+        ms, lo_e, hi_e = [], [], []
+        for di in range(len(deltas)):
+            est, lo, hi = _boot_mean_err95(sp_pd[ti, ji, gi, di, :], seed=260 + gi * 13 + di)
+            ms.append(est)
+            lo_e.append(lo)
+            hi_e.append(hi)
+        ax.errorbar(
+            deltas,
+            ms,
+            yerr=[lo_e, hi_e],
+            fmt="o-",
+            color=g_colors.get(glabel, "#444444"),
+            lw=1.7,
+            capsize=2.5,
+            label=glabel,
+        )
+    ax_r = ax.twinx()
+    ax_r.spines["right"].set_visible(True)
+    if "stagger_t2_contam" in e4:
+        t2_c = np.asarray(e4["stagger_t2_contam"].values[ti, ji], dtype=np.float64)
+        ax_r.plot(deltas, t2_c, ":", color="#cb181d", lw=1.6, label="T2 jitter leak")
+        ax_r.set_ylabel("T2 contamination fraction", color="#cb181d")
+        ax_r.tick_params(axis="y", colors="#cb181d")
+        ax_r.set_ylim(-0.02, 1.05)
+    else:
+        ax_r.set_visible(False)
+    ax.set_xscale("log")
+    ax.set_xticks(deltas)
+    ax.set_xticklabels([f"{d:g}" for d in deltas])
+    ax.set_xlabel(r"Delay stagger step $\delta$ (ms)")
+    ax.set_ylabel(r"Mean $\mathrm{C\text{-}S}$ $P_D$ (95% CI)")
+    ax.set_title(rf"B. Stagger ($\tau_g={tg_st[ti]:g}$ ms, $\sigma_j={jit_st[ji]:g}$ ms)")
+    ax.grid(True, alpha=0.25, linestyle="--")
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax_r.get_legend_handles_labels() if "stagger_t2_contam" in e4 else ([], [])
+    ax.legend(
+        h1 + h2, l1 + l2, frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd",
+        fontsize=7.3,
+    )
+
+    # Panel C: Output time-constant tau_O scaling with T4 bounds vs wide_unbounded (95% CIs).
+    ax = axes[2]
+    to_pd = np.asarray(e4["tau_o_p_d"].values, dtype=np.float64)
+    scales = np.asarray(e4.coords["tau_o_scale"].values, dtype=np.float64)
+    circs = [str(c) for c in e4.coords["tau_o_circuit"].values]
+    bmodes = [str(b) for b in e4.coords["bound_mode"].values]
+    styles = {
+        ("C-S", "t4_bounded"): ("#1b9e77", "o-", "C-S (T4 bounded)"),
+        ("C-S", "wide_unbounded"): ("#1b9e77", "o--", "C-S (unbounded)"),
+        ("C-SG", "t4_bounded"): ("#d95f02", "s-", "C-SG (T4 bounded)"),
+        ("C-SG", "wide_unbounded"): ("#d95f02", "s--", "C-SG (unbounded)"),
+    }
+    for ci_c, circ in enumerate(circs):
+        for bi, bmode in enumerate(bmodes):
+            col, fmt, lbl = styles.get((circ, bmode), ("#555555", "-", f"{circ} ({bmode})"))
+            ms, lo_e, hi_e = [], [], []
+            for si_s in range(len(scales)):
+                est, lo, hi = _boot_mean_err95(
+                    to_pd[ci_c, bi, si_s, :], seed=310 + ci_c * 17 + bi * 7 + si_s
+                )
+                ms.append(est)
+                lo_e.append(lo)
+                hi_e.append(hi)
+            ax.errorbar(
+                scales, ms, yerr=[lo_e, hi_e], fmt=fmt, color=col, lw=1.7, capsize=2.5, label=lbl
+            )
+    ax.set_xscale("log")
+    ax.set_xticks(scales)
+    ax.set_xticklabels([f"{s:g}x" for s in scales])
+    ax.set_xlabel(r"Output timescale multiplier ($\tau_O / \tau_O^\ast$)")
+    ax.set_ylabel(r"Mean $P_D$ (95% CI)")
+    ax.set_title(r"C. T4 floor/ceiling protection across $\tau_O$")
+    ax.grid(True, alpha=0.25, linestyle="--")
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd", fontsize=7.3)
+
+    phase_lbl = e4.attrs.get("phase", "eval")
+    fig.suptitle(f"F5. Circuit implementation trade-offs ({phase_lbl})", fontsize=11, y=1.02)
+    _save_fig(fig, output_pdf, output_png)
+
+
+def plot_f6_learned_observers(
+    e5_zarr: Path,
+    output_pdf: Path,
+    *,
+    e2_zarr: Path | None = None,
+    output_png: Path | None = None,
+    sesoi_pd: float | None = None,
+) -> None:
+    """Plot F6 learned observers vs ideal bound O2 and bias-free L-SNN delay inspection."""
+    _apply_style()
+    e5 = load_results_zarr(e5_zarr)
+    eff_sesoi = float(e5.attrs.get("sesoi_pd", 0.05)) if sesoi_pd is None else float(sesoi_pd)
+    obs_e5 = [str(x) for x in e5.coords["observer"].values]
+    cond_e5 = [str(c) for c in e5.coords["condition"].values]
+    cond_e5_set = set(cond_e5)
+    pd5 = np.asarray(e5["p_d"].values, dtype=np.float64)
+    n_neu = np.asarray(e5["n_neurons"].values, dtype=np.int64)
+    u_n = np.array(sorted(set(int(v) for v in n_neu)), dtype=np.int64)
+
+    fig, axes = plt.subplots(1, 3, figsize=(15.6, 4.5), dpi=200)
+
+    # Panel A: L-SNN and L-GRU vs O2 (and condition-matched C-S / C-G from E2 with 95% CIs).
+    ax = axes[0]
+    styles = [
+        ("O2", "#1b9e77", "o-", r"$\mathrm{O2}$ (causal optimal)"),
+        ("L-GRU", "#386cb0", "s-", "L-GRU (secondary)"),
+        ("L-SNN", "#d95f02", "^-", "L-SNN (secondary)"),
+    ]
+    for oname, col, fmt, lbl in styles:
+        if oname not in obs_e5:
+            continue
+        oi = obs_e5.index(oname)
+        means, lo_e, hi_e = [], [], []
+        for ni, n_val in enumerate(u_n):
+            m_n = n_neu == n_val
+            per_seed = np.nanmean(pd5[m_n, oi, :], axis=0)
+            est, lo, hi = _boot_mean_err95(per_seed, seed=80 + oi * 7 + ni)
+            means.append(est)
+            lo_e.append(lo)
+            hi_e.append(hi)
+        ax.errorbar(u_n, means, yerr=[lo_e, hi_e], fmt=fmt, color=col, lw=1.8, capsize=3, label=lbl)
+
+    if e2_zarr is not None and Path(e2_zarr).exists():
+        e2 = load_results_zarr(e2_zarr)
+        obs_e2 = [str(x) for x in e2.coords["observer"].values]
+        cond_e2 = [str(c) for c in e2.coords["condition"].values]
+        match_e2 = np.array([c in cond_e5_set for c in cond_e2], dtype=np.bool_)
+        if not np.any(match_e2):
+            match_e2 = np.asarray(e2["cv_g"].values, dtype=np.float64) <= 0.5 + 1e-12
+        pd2 = np.asarray(e2["p_d"].values, dtype=np.float64)
+        n2 = np.asarray(e2["n_neurons"].values, dtype=np.int64)
+        for ri_k, (ref_name, col) in enumerate(
+            [("C-G(derived,rate)", "#e7298a"), ("C-S(derived,rate)", "#7570b3")]
+        ):
+            if ref_name in obs_e2:
+                ri = obs_e2.index(ref_name)
+                ms, lo_e, hi_e = [], [], []
+                for ni, n_val in enumerate(u_n):
+                    m = match_e2 & (n2 == n_val)
+                    per_seed = (
+                        np.nanmean(pd2[m, ri, :], axis=0) if np.any(m) else np.array([np.nan])
+                    )
+                    est, lo, hi = _boot_mean_err95(per_seed, seed=130 + ri_k * 11 + ni)
+                    ms.append(est)
+                    lo_e.append(lo)
+                    hi_e.append(hi)
+                ax.errorbar(
+                    u_n, ms, yerr=[lo_e, hi_e], fmt="--", color=col, lw=1.4, capsize=2,
+                    label=ref_name,
+                )
+
+    if len(u_n) > 1:
+        ax.set_xscale("log")
+        ax.set_xticks(u_n)
+        ax.set_xticklabels([str(int(n)) for n in u_n])
+    ax.set_ylim(-0.02, 1.02)
+    ax.set_xlabel("Assembly size $N$")
+    ax.set_ylabel(r"Mean $P_D$ ($\mathrm{CV}_g \leq 0.5$, 95% CI)")
+    ax.set_title(r"A. Learned observers vs $\mathrm{O2}$ bound")
+    ax.grid(True, alpha=0.25, linestyle="--")
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd", fontsize=7.2)
+
+    # Panel B: Implementation gap Delta_I = P_D(O2) - P_D(learned) across N.
+    ax = axes[1]
+    io2 = obs_e5.index("O2")
+    ax.axhspan(
+        -eff_sesoi, eff_sesoi, color="#d9f0d3", alpha=0.55, label=f"SESOI ($\\pm{eff_sesoi:g}$)"
+    )
+    ax.axhline(0.0, color="#444444", ls=":", lw=1.0)
+    for oname, col, fmt in [("L-GRU", "#386cb0", "s-"), ("L-SNN", "#d95f02", "^-")]:
+        if oname not in obs_e5:
+            continue
+        oi = obs_e5.index(oname)
+        means, lo_e, hi_e = [], [], []
+        for ni, n_val in enumerate(u_n):
+            m_n = n_neu == n_val
+            per_seed = np.nanmean(pd5[m_n, io2, :] - pd5[m_n, oi, :], axis=0)
+            est, lo, hi = _boot_mean_err95(per_seed, seed=90 + oi * 7 + ni)
+            means.append(est)
+            lo_e.append(lo)
+            hi_e.append(hi)
+        ax.errorbar(
+            u_n,
+            means,
+            yerr=[lo_e, hi_e],
+            fmt=fmt,
+            color=col,
+            lw=1.7,
+            capsize=3,
+            label=rf"$\Delta_I(\mathrm{{{oname}}})$",
+        )
+    if len(u_n) > 1:
+        ax.set_xscale("log")
+        ax.set_xticks(u_n)
+        ax.set_xticklabels([str(int(n)) for n in u_n])
+    ax.set_xlabel("Assembly size $N$")
+    ax.set_ylabel(r"Implementation gap $\mathrm{O2} - \mathrm{learned}$ (95% CI)")
+    ax.set_title("B. Learned implementation gap")
+    ax.grid(True, alpha=0.25, linestyle="--")
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd")
+
+    # Panel C: Shared-bin L-SNN learned DCLS delays + init reference + movement/dispersion summary.
+    ax = axes[2]
+    delays_ms = np.asarray(e5["lsnn_delays_ms"].values, dtype=np.float64)
+    n_branches = delays_ms.shape[1]
+    b_cols = ["#1b9e77", "#d95f02", "#7570b3"]
+    hi_d = max(5.0, float(np.ceil(max(50.0, float(np.nanmax(delays_ms))))))
+    bins = np.linspace(0.0, hi_d, 17)
+    for bi in range(n_branches):
+        std_b = float(np.std(delays_ms[:, bi]))
+        ax.hist(
+            delays_ms[:, bi],
+            bins=bins,
+            alpha=0.55,
+            color=b_cols[bi % len(b_cols)],
+            edgecolor="white",
+            label=f"Branch {bi} (med={float(np.median(delays_ms[:, bi])):.1f}, SD={std_b:.1f} ms)",
+        )
+    ann_lines: list[str] = []
+    if "lsnn_init_delays_ms" in e5:
+        init_d = np.asarray(e5["lsnn_init_delays_ms"].values, dtype=np.float64)
+        init_med = float(np.nanmedian(init_d))
+        ax.axvline(
+            init_med, color="#333333", ls="--", lw=1.2, label=f"Init med ({init_med:.1f} ms)"
+        )
+    if "lsnn_delay_shift_ms" in e5:
+        shift_abs = np.abs(np.asarray(e5["lsnn_delay_shift_ms"].values, dtype=np.float64))
+        ann_lines.append(f"Mean $|d-d_0|$: {float(np.mean(shift_abs)):.2f} ms")
+    if n_branches >= 2:
+        abs_off = np.abs(delays_ms[:, 1] - delays_ms[:, 0])
+        ann_lines.append(f"Mean $|d_1-d_0|$: {float(np.mean(abs_off)):.2f} ms")
+    if ann_lines:
+        ax.text(
+            0.97,
+            0.96,
+            "\n".join(ann_lines),
+            transform=ax.transAxes,
+            ha="right",
+            va="top",
+            fontsize=7.6,
+            bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "alpha": 0.92, "ec": "#ccc"},
+        )
+    ax.set_xlabel("Learned causal delay (ms)")
+    ax.set_ylabel("Channel count")
+    ax.set_title("C. L-SNN learned DCLS delay structure")
+    ax.grid(True, alpha=0.25, linestyle="--")
+    ax.legend(
+        loc="upper left", frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd",
+        fontsize=7.2,
+    )
+
+    phase_lbl = e5.attrs.get("phase", "eval")
+    fig.suptitle(f"F6. Learned observers & delay structure ({phase_lbl})", fontsize=11, y=1.02)
+    _save_fig(fig, output_pdf, output_png)
+
+
+def plot_f7_realdata(
+    partb_zarr: Path,
+    output_pdf: Path,
+    *,
+    parta_zarr: Path | None = None,
+    output_png: Path | None = None,
+) -> None:
+    """Plot F7 real-data validation: params, readable fraction vs dither, and extrapolation."""
+    _apply_style()
+    ds = load_results_zarr(partb_zarr)
+    fig, axes = plt.subplots(1, 3, figsize=(15.6, 4.5), dpi=200)
+
+    # Panel A: Unbiased Part A random-sample CV_g (when supplied) & Part B evaluated pairs + tau_g.
+    ax = axes[0]
+    cv_b = np.asarray(ds["hmm_fit_cv_g"].values, dtype=np.float64)
+    cv_b_fin = cv_b[np.isfinite(cv_b)]
+    tg_b = np.asarray(ds["hmm_fit_tau_g_ms"].values, dtype=np.float64)
+    tg_b_ident = tg_b[np.isfinite(tg_b) & (cv_b >= 0.10)]
+    bins_cv = np.linspace(0.0, max(0.8, float(np.nanmax(cv_b_fin)) if cv_b_fin.size else 0.8), 16)
+    ann_a: list[str] = []
+
+    if parta_zarr is not None and Path(parta_zarr).exists():
+        ds_a = load_results_zarr(parta_zarr)
+        rand_m = np.asarray(ds_a["fit_in_random_sample"].values, dtype=np.bool_)
+        cv_a = np.asarray(ds_a["hmm_null_cv_g"].values[rand_m], dtype=np.float64)
+        cv_a_fin = cv_a[np.isfinite(cv_a)]
+        tg_a = np.asarray(ds_a["hmm_null_tau_g_ms"].values[rand_m], dtype=np.float64)
+        tg_a_id = tg_a[np.isfinite(tg_a) & (cv_a >= 0.10)]
+        if cv_a_fin.size > 0:
+            ax.hist(
+                cv_a_fin,
+                bins=bins_cv,
+                density=True,
+                color="#9ecae1",
+                alpha=0.70,
+                edgecolor="white",
+                label=f"Part A random (n={cv_a_fin.size}, med={float(np.median(cv_a_fin)):.2f})",
+            )
+        if tg_a_id.size > 0:
+            ann_a.append(f"Part A med $\\tau_g$: {float(np.median(tg_a_id)):.0f} ms")
+    if cv_b_fin.size > 0:
+        ax.hist(
+            cv_b_fin,
+            bins=bins_cv,
+            density=parta_zarr is not None and Path(parta_zarr).exists(),
+            color="#386cb0",
+            alpha=0.65,
+            edgecolor="white",
+            label=f"Part B eval pairs (n={cv_b_fin.size}, med={float(np.median(cv_b_fin)):.2f})",
+        )
+    if tg_b_ident.size > 0:
+        ann_a.append(f"Part B med $\\tau_g$: {float(np.median(tg_b_ident)):.0f} ms")
+    if ann_a:
+        ax.text(
+            0.97,
+            0.62,
+            "\n".join(ann_a),
+            transform=ax.transAxes,
+            ha="right",
+            va="top",
+            fontsize=7.6,
+            bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "alpha": 0.92, "ec": "#ccc"},
+        )
+    ax.axvline(0.5, color="#b2182b", ls="--", lw=1.3, label="Realistic bound ($0.5$)")
+    ax.set_xlabel(r"Fitted gain variability $\mathrm{CV}_g$")
+    ax.set_ylabel(
+        "Density" if (parta_zarr is not None and Path(parta_zarr).exists()) else "Evaluated pairs"
+    )
+    ax.set_title(r"A. Empirical gain variability ($\mathrm{CV}_g, \tau_g$)")
+    ax.grid(True, alpha=0.25, linestyle="--")
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd", fontsize=7.2)
+
+    # Panel B: UE readable fraction (O2f & fixed C-S) vs dithered chance with paired-diff CI.
+    ax = axes[1]
+    o2_r = np.asarray(ds["o2f_readable_fraction"].values, dtype=np.float64)
+    o2_d = np.asarray(ds["o2f_dither_chance_fraction"].values, dtype=np.float64)
+    cs_r = np.asarray(ds["cs_readable_fraction"].values, dtype=np.float64)
+    cs_d = np.asarray(ds["cs_dither_chance_fraction"].values, dtype=np.float64)
+    n_ues = np.asarray(ds["n_ues_heldout"].values, dtype=np.int64)
+    n_pairs_ue = int(np.sum(n_ues > 0))
+    n_ues_tot = int(np.sum(n_ues))
+
+    bars = [
+        ("O2f\n(real)", o2_r, "#1b9e77"),
+        ("O2f\n(dither)", o2_d, "#a6dba0"),
+        ("C-S\n(real)", cs_r, "#d95f02"),
+        ("C-S\n(dither)", cs_d, "#fdb863"),
+    ]
+    x_pos = np.arange(len(bars))
+    for xi, (_, vals, col) in enumerate(bars):
+        est, lo, hi = _boot_mean_err95(vals, seed=110 + xi)
+        if np.isfinite(est):
+            ax.bar(xi, est, yerr=[[lo], [hi]], capsize=4, color=col, edgecolor="white", width=0.62)
+    d_o2, d_o2_lo, d_o2_hi = _boot_mean_err95(o2_r - o2_d, seed=140)
+    d_cs, d_cs_lo, d_cs_hi = _boot_mean_err95(cs_r - cs_d, seed=141)
+    ann_b = [f"Pairs w/ UEs: {n_pairs_ue}, UEs: {n_ues_tot}"]
+    if np.isfinite(d_o2):
+        ann_b.append(f"O2f $\\Delta$: {d_o2:+.3f} [{d_o2 - d_o2_lo:+.3f}, {d_o2 + d_o2_hi:+.3f}]")
+    if np.isfinite(d_cs):
+        ann_b.append(f"C-S $\\Delta$: {d_cs:+.3f} [{d_cs - d_cs_lo:+.3f}, {d_cs + d_cs_hi:+.3f}]")
+    ax.text(
+        0.97,
+        0.96,
+        "\n".join(ann_b),
+        transform=ax.transAxes,
+        ha="right",
+        va="top",
+        fontsize=7.3,
+        bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "alpha": 0.92, "ec": "#ccc"},
+    )
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels([b[0] for b in bars])
+    ax.set_ylim(0.0, 1.05)
+    ax.set_ylabel(r"Fraction of UEs detected within $[0, L^\ast]$")
+    ax.set_title("B. Single-trial UE readable fraction (95% CI)")
+    ax.grid(True, axis="y", alpha=0.25, linestyle="--")
+
+    # Panel C: Exploratory minimal-N assembly extrapolation (SIP phi=1.0 & MIP phi=0.6).
+    ax = axes[2]
+    cutoff = float(ds.attrs.get("unreadable_pd_threshold", 0.5))
+    n_ex = np.asarray(ds.coords["extrap_n"].values, dtype=np.int64)
+    pd_ex = np.asarray(ds["extrap_o2_pd_mean"].values, dtype=np.float64)
+    lo_ex = np.asarray(ds["extrap_o2_pd_ci95_low"].values, dtype=np.float64)
+    hi_ex = np.asarray(ds["extrap_o2_pd_ci95_high"].values, dtype=np.float64)
+    ax.errorbar(
+        n_ex,
+        pd_ex,
+        yerr=[np.maximum(0.0, pd_ex - lo_ex), np.maximum(0.0, hi_ex - pd_ex)],
+        fmt="o-",
+        color="#7570b3",
+        lw=2.0,
+        capsize=3,
+        label=r"SIP ($\phi=1.0$) $\mathrm{O2}$ $P_D$",
+    )
+    if "extrap_mip_o2_pd_mean" in ds:
+        pd_m = np.asarray(ds["extrap_mip_o2_pd_mean"].values, dtype=np.float64)
+        lo_m = np.asarray(ds["extrap_mip_o2_pd_ci95_low"].values, dtype=np.float64)
+        hi_m = np.asarray(ds["extrap_mip_o2_pd_ci95_high"].values, dtype=np.float64)
+        ax.errorbar(
+            n_ex,
+            pd_m,
+            yerr=[np.maximum(0.0, pd_m - lo_m), np.maximum(0.0, hi_m - pd_m)],
+            fmt="s--",
+            color="#d95f02",
+            lw=1.8,
+            capsize=3,
+            label=r"MIP ($\phi=0.6$) $\mathrm{O2}$ $P_D$",
+        )
+    ax.axhline(cutoff, color="#b2182b", ls="--", lw=1.2, label=f"Cutoff ($P_D={cutoff:g}$)")
+    n_min_sip = int(ds.attrs.get("n_min_readable_exploratory", -1))
+    if n_min_sip > 0:
+        ax.axvline(
+            n_min_sip,
+            color="#7570b3",
+            ls=":",
+            lw=1.2,
+            label=f"$N_{{\\min}}^{{\\mathrm{{SIP}}}}={n_min_sip}$",
+        )
+    n_min_mip = int(ds.attrs.get("n_min_readable_mip_exploratory", -1))
+    if n_min_mip > 0:
+        ax.axvline(
+            n_min_mip,
+            color="#d95f02",
+            ls=":",
+            lw=1.2,
+            label=f"$N_{{\\min}}^{{\\mathrm{{MIP}}}}={n_min_mip}$",
+        )
+    if len(n_ex) > 1:
+        ax.set_xscale("log")
+        ax.set_xticks(n_ex)
+        ax.set_xticklabels([str(int(v)) for v in n_ex])
+    ax.set_ylim(-0.02, 1.05)
+    ax.set_xlabel("Extrapolated assembly size $N$")
+    ax.set_ylabel(r"Simulated $\mathrm{O2}$ $P_D$ (95% CI)")
+    ax.set_title("C. EXPLORATORY assembly extrapolation")
+    ax.grid(True, alpha=0.25, linestyle="--")
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd", fontsize=7.2)
+
+    sid = ds.attrs.get("session_id", "")
+    fig.suptitle(f"F7. Real-data Part B validation ({sid})", fontsize=11, y=1.02)
+    _save_fig(fig, output_pdf, output_png)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate readsync verification figures.")
+    parser = argparse.ArgumentParser(description="Generate readsync figures.")
     parser.add_argument(
         "figure",
-        choices=["t1", "t2", "t7", "parta_params", "parta_ppc"],
+        choices=[
+            "f1",
+            "t1",
+            "t2",
+            "t7",
+            "parta_params",
+            "parta_ppc",
+            "f2",
+            "f3",
+            "f4",
+            "f5",
+            "f6",
+            "f7",
+        ],
         help="Figure target to build.",
     )
     parser.add_argument("--pdf", type=Path, required=True, help="Output PDF path.")
@@ -1249,9 +2594,33 @@ def main() -> None:
         default=Path("results/realdata/partA_fit.zarr"),
         help="Input Part A fit Zarr store for real-data diagnostic figures.",
     )
+    parser.add_argument("--e1-zarr", type=Path, default=Path("results/confirmatory/e1_theory.zarr"))
+    parser.add_argument(
+        "--e2-zarr", type=Path, default=Path("results/confirmatory/e2_readability.zarr")
+    )
+    parser.add_argument(
+        "--e3-zarr", type=Path, default=Path("results/confirmatory/e3_confound_lags.zarr")
+    )
+    parser.add_argument(
+        "--e4-zarr", type=Path, default=Path("results/confirmatory/e4_circuits.zarr")
+    )
+    parser.add_argument(
+        "--e5-zarr", type=Path, default=Path("results/confirmatory/e5_learned.zarr")
+    )
+    parser.add_argument(
+        "--parta-zarr", type=Path, default=None, help="Optional Part A Zarr for F7 Panel A."
+    )
+    parser.add_argument(
+        "--partb-zarr", type=Path, default=Path("results/realdata/partB_eval.zarr")
+    )
+    parser.add_argument("--sesoi-pd", type=float, default=None)
+    parser.add_argument("--uea-power-threshold", type=float, default=0.8)
+    parser.add_argument("--unreadable-pd-threshold", type=float, default=0.5)
     args = parser.parse_args()
 
-    if args.figure == "t1":
+    if args.figure == "f1":
+        plot_f1_schematic(args.pdf, output_png=args.png)
+    elif args.figure == "t1":
         plot_t1_verification(args.pdf, output_png=args.png, n_seeds=args.n_seeds)
     elif args.figure == "t2":
         plot_t2_verification(args.pdf, output_png=args.png, n_seeds=min(args.n_seeds, 12))
@@ -1261,6 +2630,38 @@ def main() -> None:
         plot_realdata_parta_params(args.fit_zarr, args.pdf, output_png=args.png)
     elif args.figure == "parta_ppc":
         plot_realdata_parta_ppc(args.fit_zarr, args.pdf, output_png=args.png)
+    elif args.figure == "f2":
+        plot_f2_theory_vs_simulation(args.e1_zarr, args.e2_zarr, args.pdf, output_png=args.png)
+    elif args.figure == "f3":
+        plot_f3_readability_map(
+            args.e2_zarr,
+            args.pdf,
+            output_png=args.png,
+            uea_power_threshold=args.uea_power_threshold,
+            unreadable_pd_threshold=args.unreadable_pd_threshold,
+        )
+    elif args.figure == "f4":
+        plot_f4_gap_decomposition(
+            args.e2_zarr,
+            args.e3_zarr,
+            args.pdf,
+            output_png=args.png,
+            sesoi_pd=0.05 if args.sesoi_pd is None else args.sesoi_pd,
+        )
+    elif args.figure == "f5":
+        plot_f5_circuit_tradeoff(args.e4_zarr, args.pdf, output_png=args.png)
+    elif args.figure == "f6":
+        plot_f6_learned_observers(
+            args.e5_zarr,
+            args.pdf,
+            e2_zarr=args.e2_zarr,
+            output_png=args.png,
+            sesoi_pd=args.sesoi_pd,
+        )
+    elif args.figure == "f7":
+        plot_f7_realdata(
+            args.partb_zarr, args.pdf, parta_zarr=args.parta_zarr, output_png=args.png
+        )
 
 
 if __name__ == "__main__":

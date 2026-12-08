@@ -14,6 +14,7 @@ import torch
 
 from readsync.generate import generate_batch
 from readsync.io import load_results_zarr
+from readsync.plots import plot_f7_realdata
 from readsync.realdata import (
     ExclusionLog,
     ExtractedSession,
@@ -839,6 +840,12 @@ def test_part_b_lock_validation_low_rate_and_disjoint_surrogates(tmp_path: Path)
     assert "O2f_paired_diff" in summary["readable_fraction"]
     assert "readable_fraction_ue_weighted" in summary
     assert "heldout_dither_far_hz" in summary
+
+    f7_pdf = tmp_path / "f7.pdf"
+    f7_png = tmp_path / "f7.png"
+    plot_f7_realdata(out_zarr, f7_pdf, output_png=f7_png)
+    assert f7_pdf.stat().st_size > 1000
+    assert f7_png.stat().st_size > 1000
 
     # Explicitly verify C-S does not crash on a low-stratum-rate pair (~1.5 Hz < 3.371 Hz).
     extracted_low = dataclasses.replace(
