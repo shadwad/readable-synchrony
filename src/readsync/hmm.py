@@ -1171,6 +1171,7 @@ def fit_hmm_ml(
     include_synchrony: bool = True,
     fix_phi: float | None = None,
     lock_window_s: tuple[float, float] | None = None,
+    init_gain_params: HMMParams | None = None,
     rng: np.random.Generator | None = None,
 ) -> FittedHMMResult:
     """Fit a two-gain-state HMM-MIP (or gain-only null HMM) by exact marginal maximum likelihood.
@@ -1225,18 +1226,91 @@ def fit_hmm_ml(
     best_params: HMMParams | None = None
     restart_lls: list[float] = []
 
-    for cfg in restart_cfgs:
-        pi1_0 = min(0.49, max(0.05, cfg["pi1"]))
-        pi0_0 = 1.0 - pi1_0
-        cv_0 = min(0.95, max(0.05, cfg["cv_g"]))
-        g0_0 = max(0.05, 1.0 - cv_0 * math.sqrt(pi1_0 / pi0_0))
-        g1_0 = 1.0 + cv_0 * math.sqrt(pi0_0 / pi1_0)
-        dg_0 = max(0.05, g1_0 / g0_0 - 1.0)
+    if init_gain_params is not None and include_synchrony:
+        null_a = (
+            torch.zeros(n_steps, dtype=torch.float64, device=device)
+            if lock_slice is not None
+            else torch.tensor(0.0, dtype=torch.float64, device=device)
+        )
+        null_candidate = HMMParams(
+            p_bg=init_gain_params.p_bg.detach().to(device=device, dtype=torch.float64),
+            pi_z=init_gain_params.pi_z.detach().to(device=device, dtype=torch.float64),
+            P_z=init_gain_params.P_z.detach().to(device=device, dtype=torch.float64),
+            pi_s=torch.tensor([1.0, 0.0], dtype=torch.float64, device=device),
+            a_t=null_a,
+            b=torch.tensor(1.0, dtype=torch.float64, device=device),
+            q=torch.tensor(0.0, dtype=torch.float64, device=device),
+            phi=torch.tensor(
+                phi_fixed_val if phi_fixed_val is not None else 1.0,
+                dtype=torch.float64,
+                device=device,
+            ),
+            dt=dt,
+            rate_compensation=rate_compensation,
+            lambda_bar=(
+                init_gain_params.lambda_bar.detach().to(device=device, dtype=torch.float64)
+                if init_gain_params.lambda_bar is not None
+                else None
+            ),
+            gains=(
+                init_gain_params.gains.detach().to(device=device, dtype=torch.float64)
+                if init_gain_params.gains is not None
+                else None
+            ),
+        )
+        with torch.no_grad():
+            null_log_emiss = compute_emission_log_probs(x_f, null_candidate, clamp_eps=1e-12)
+            null_ll = float(
+                forward_log_likelihood(
+                    null_log_emiss,
+                    null_candidate.pi_z,
+                    null_candidate.P_z,
+                    null_candidate.pi_s,
+                    null_candidate.a_t,
+                    null_candidate.b,
+                )
+                .sum()
+                .item()
+            )
+        if math.isfinite(null_ll):
+            best_ll = null_ll
+            best_params = null_candidate
 
-        p01_0 = min(0.45, max(1e-5, dt * pi1_0 / cfg["tau_g_s"]))
-        p10_0 = min(0.45, max(1e-5, dt * pi0_0 / cfg["tau_g_s"]))
+    restart_plan: list[tuple[bool, dict[str, float]]] = [
+        (False, cfg) for cfg in restart_cfgs
+    ]
+    if init_gain_params is not None and include_synchrony:
+        restart_plan.insert(0, (True, restart_cfgs[0]))
 
-        u_lam = torch.nn.Parameter(torch.log(lam_emp.clone().to(device=device)))
+    for use_warm, cfg in restart_plan:
+        if use_warm:
+            assert init_gain_params is not None
+            lam_init = (
+                init_gain_params.lambda_bar.detach().to(device=device, dtype=torch.float64)
+                if init_gain_params.lambda_bar is not None
+                else lam_emp.clone().to(device=device)
+            )
+            p01_0 = min(0.999999, max(1e-9, float(init_gain_params.P_z[0, 1].item())))
+            p10_0 = min(0.999999, max(1e-9, float(init_gain_params.P_z[1, 0].item())))
+            if init_gain_params.gains is not None:
+                g0_0 = max(1e-6, float(init_gain_params.gains[0].item()))
+                g1_0 = max(g0_0, float(init_gain_params.gains[1].item()))
+                dg_0 = max(1e-6, g1_0 / g0_0 - 1.0)
+            else:
+                g0_0 = 0.8
+                dg_0 = 0.25
+        else:
+            lam_init = lam_emp.clone().to(device=device)
+            pi1_0 = min(0.49, max(0.05, cfg["pi1"]))
+            pi0_0 = 1.0 - pi1_0
+            cv_0 = min(0.95, max(0.05, cfg["cv_g"]))
+            g0_0 = max(0.05, 1.0 - cv_0 * math.sqrt(pi1_0 / pi0_0))
+            g1_0 = 1.0 + cv_0 * math.sqrt(pi0_0 / pi1_0)
+            dg_0 = max(0.05, g1_0 / g0_0 - 1.0)
+            p01_0 = min(0.45, max(1e-5, dt * pi1_0 / cfg["tau_g_s"]))
+            p10_0 = min(0.45, max(1e-5, dt * pi0_0 / cfg["tau_g_s"]))
+
+        u_lam = torch.nn.Parameter(torch.log(torch.clamp(lam_init, min=1e-6)))
         u_p01 = torch.nn.Parameter(torch.tensor(_logit(p01_0), dtype=torch.float64, device=device))
         u_p10 = torch.nn.Parameter(torch.tensor(_logit(p10_0), dtype=torch.float64, device=device))
         u_dg = torch.nn.Parameter(
@@ -1245,15 +1319,20 @@ def fit_hmm_ml(
         opt_params: list[torch.nn.Parameter] = [u_lam, u_p01, u_p10, u_dg]
 
         if include_synchrony:
-            a_0 = min(0.45, max(1e-6, cfg["onset_hz"] * dt))
-            b_0 = min(0.45, max(1e-5, dt / cfg["tau_s_s"]))
-            phi_0 = phi_fixed_val if phi_fixed_val is not None else cfg["phi"]
-            q_0 = min(0.45, max(1e-5, cfg["nu_hz"] * dt))
-            if rate_compensation:
-                q_max_0 = min(0.999, 0.999 * (lam_min_emp * g0_0 * dt) / max(1e-6, phi_0))
-                q_frac_0 = min(0.92, max(1e-4, q_0 / max(1e-9, q_max_0)))
+            if use_warm:
+                a_0 = 2e-3
+                b_0 = min(0.45, max(1e-4, dt / 0.10))
+                q_frac_0 = 0.05
             else:
-                q_frac_0 = q_0
+                a_0 = min(0.45, max(1e-6, cfg["onset_hz"] * dt))
+                b_0 = min(0.45, max(1e-5, dt / cfg["tau_s_s"]))
+                phi_0 = phi_fixed_val if phi_fixed_val is not None else cfg["phi"]
+                q_0 = min(0.45, max(1e-5, cfg["nu_hz"] * dt))
+                if rate_compensation:
+                    q_max_0 = min(0.999, 0.999 * (lam_min_emp * g0_0 * dt) / max(1e-6, phi_0))
+                    q_frac_0 = min(0.92, max(1e-4, q_0 / max(1e-9, q_max_0)))
+                else:
+                    q_frac_0 = q_0
 
             u_a: torch.nn.Parameter | None = torch.nn.Parameter(
                 torch.tensor(_logit(a_0), dtype=torch.float64, device=device)
@@ -1267,10 +1346,9 @@ def fit_hmm_ml(
             opt_params.extend([u_a, u_b, u_q])
 
             if lock_slice is not None:
+                a_lock_0 = 2e-3 if use_warm else max(1e-4, cfg["a_lock"])
                 u_a_lock: torch.nn.Parameter | None = torch.nn.Parameter(
-                    torch.tensor(
-                        _logit(max(1e-4, cfg["a_lock"])), dtype=torch.float64, device=device
-                    )
+                    torch.tensor(_logit(a_lock_0), dtype=torch.float64, device=device)
                 )
                 opt_params.append(u_a_lock)
             else:

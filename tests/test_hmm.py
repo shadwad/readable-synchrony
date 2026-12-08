@@ -648,6 +648,45 @@ def test_ml_fitting_likelihood_feasibility_and_parameter_recovery() -> None:
     null_res = fit_hmm_ml(train_batch, n_restarts=3, max_iter=40, include_synchrony=False)
     assert not null_res.include_synchrony
     assert null_res.log_likelihood < fit_res.log_likelihood - 50.0
+
+    warm_full = fit_hmm_ml(
+        train_batch,
+        n_restarts=1,
+        max_iter=20,
+        include_synchrony=True,
+        init_gain_params=null_res.params,
+    )
+    assert warm_full.log_likelihood >= null_res.log_likelihood
+    assert warm_full.log_likelihood > null_res.log_likelihood + 20.0
+
+    # On null data (nu=0), warm-started full fit must never fall below null_ll.
+    null_cond = Condition(
+        name="ml_null_warm_check",
+        regime="ongoing",
+        gen_params=GenParams(
+            n_neurons=2,
+            phi=1.0,
+            nu=0.0,
+            lambda_bar=15.0,
+            cv_g=0.25,
+            tau_g=0.2,
+            tau_s=0.1,
+            dt=0.001,
+        ),
+        duration_s=5.0,
+        n_trials=8,
+        onset_rate_hz=0.0,
+    )
+    null_batch, _ = generate_batch(null_cond, make_rngs("dev", null_cond.condition_hash(), 7))
+    null_only = fit_hmm_ml(null_batch, n_restarts=2, max_iter=25, include_synchrony=False)
+    warm_on_null = fit_hmm_ml(
+        null_batch,
+        n_restarts=1,
+        max_iter=20,
+        include_synchrony=True,
+        init_gain_params=null_only.params,
+    )
+    assert warm_on_null.log_likelihood >= null_only.log_likelihood
     null_est = null_res.summary_dict()
     assert abs(float(null_est["cv_g"]) - 0.5) < 0.10  # type: ignore[arg-type]
 

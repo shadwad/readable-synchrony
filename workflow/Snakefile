@@ -1,9 +1,16 @@
 """Snakemake workflow for Readable Synchrony."""
 
+from pathlib import Path
 import sys
+import yaml
 
-PHASE = config.get("phase", "dev")
 PYTHON = sys.executable
+REALDATA_CONFIG = config.get("realdata_config", "config/realdata.yaml")
+_RD_YAML = yaml.safe_load(Path(REALDATA_CONFIG).read_text(encoding="utf-8"))
+PART_A_SESSION = config.get("part_a_session", _RD_YAML["splits"]["part_a_sessions"][0])
+REALDATA_DIR = _RD_YAML["dataset"]["data_dir"]
+PART_A_DATA_DIR = f"{REALDATA_DIR}/{PART_A_SESSION}"
+REALDATA_WORKERS = int(config.get("realdata_workers", _RD_YAML["analysis"].get("n_workers", 1)))
 
 
 rule all:
@@ -11,6 +18,67 @@ rule all:
         "figures/t1_inflation.pdf",
         "figures/t2_delay_null.pdf",
         "figures/t7_readability.pdf",
+        "figures/realdata_partA_params.pdf",
+        "figures/realdata_partA_ppc.pdf",
+
+
+rule realdata_partA:
+    input:
+        "results/realdata/partA_fit.zarr",
+        "results/realdata/partA_summary.json",
+        "figures/realdata_partA_params.pdf",
+        "figures/realdata_partA_ppc.pdf",
+
+
+rule fetch:
+    input:
+        cfg=REALDATA_CONFIG,
+    output:
+        manifest=f"{PART_A_DATA_DIR}/manifest.json",
+    shell:
+        '"{PYTHON}" -m readsync.realdata fetch --config {input.cfg} --session {PART_A_SESSION}'
+
+
+rule extract:
+    input:
+        cfg=REALDATA_CONFIG,
+        manifest=rules.fetch.output.manifest,
+    output:
+        zarr=directory("results/realdata/partA_extracted.zarr"),
+    shell:
+        '"{PYTHON}" -m readsync.realdata extract --config {input.cfg} --session {PART_A_SESSION} --output {output.zarr}'
+
+
+rule partA_fit:
+    input:
+        cfg=REALDATA_CONFIG,
+        extracted=rules.extract.output.zarr,
+    output:
+        zarr=directory("results/realdata/partA_fit.zarr"),
+        summary="results/realdata/partA_summary.json",
+    threads: REALDATA_WORKERS
+    shell:
+        '"{PYTHON}" -m readsync.realdata parta-fit --config {input.cfg} --extracted {input.extracted} --output {output.zarr} --summary-json {output.summary}'
+
+
+rule figure_realdata_partA_params:
+    input:
+        fit=rules.partA_fit.output.zarr,
+    output:
+        pdf="figures/realdata_partA_params.pdf",
+        png="figures/realdata_partA_params.png",
+    shell:
+        '"{PYTHON}" -m readsync.plots parta_params --fit-zarr {input.fit} --pdf {output.pdf} --png {output.png}'
+
+
+rule figure_realdata_partA_ppc:
+    input:
+        fit=rules.partA_fit.output.zarr,
+    output:
+        pdf="figures/realdata_partA_ppc.pdf",
+        png="figures/realdata_partA_ppc.png",
+    shell:
+        '"{PYTHON}" -m readsync.plots parta_ppc --fit-zarr {input.fit} --pdf {output.pdf} --png {output.png}'
 
 
 rule figure_t1:

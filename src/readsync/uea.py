@@ -81,6 +81,35 @@ class UEAResult:
         return int(np.sum(self.ue_mask))
 
 
+@dataclass(frozen=True)
+class PairwiseUEABatchResult:
+    """Vectorized window-level UEA outputs across an explicit list of neuron pairs."""
+
+    pairs: np.ndarray  # int64, [P, 2]
+    window_starts_s: np.ndarray  # float64, [W]
+    window_centers_s: np.ndarray  # float64, [W]
+    n_emp: np.ndarray  # float64, [P, W]
+    n_exp: np.ndarray  # float64, [P, W]
+    p_values: np.ndarray  # float64, [P, W]
+    joint_surprise: np.ndarray  # float64, [P, W]
+    significant_windows: np.ndarray  # bool, [P, W]
+    method: str
+    bin_width_s: float
+    window_s: float
+    step_s: float
+    alpha: float
+    n_trials: int
+    n_units: int
+
+    @property
+    def n_pairs(self) -> int:
+        return int(self.pairs.shape[0])
+
+    @property
+    def n_windows(self) -> int:
+        return int(self.window_starts_s.shape[0])
+
+
 def _bin_spike_batch(batch: SpikeBatch, bin_width_s: float) -> np.ndarray:
     """Discretize ``SpikeBatch`` into binary ``[trials, N, n_bins]`` array at ``bin_width_s``."""
     if bin_width_s <= 0.0:
@@ -344,6 +373,188 @@ def run_pairwise_uea(
     )
 
 
+def run_pairs_uea(
+    batch: SpikeBatch,
+    pairs: Sequence[tuple[int, int]] | np.ndarray,
+    *,
+    method: UEAMethod = "analytic_trial_by_trial",
+    bin_width_s: float = 0.001,
+    window_s: float = 0.100,
+    step_s: float = 0.005,
+    alpha: float = 0.05,
+) -> PairwiseUEABatchResult:
+    """Run exact per-pair UEA across many pairs in one vectorized pass."""
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+    canon_method = _canonical_method(method)
+
+    pairs_arr = np.asarray(pairs, dtype=np.int64)
+    if pairs_arr.size == 0:
+        pairs_arr = pairs_arr.reshape(0, 2)
+    elif pairs_arr.ndim != 2 or pairs_arr.shape[1] != 2:
+        raise ValueError(f"pairs must have shape [P, 2], got {pairs_arr.shape}")
+
+    binned = _bin_spike_batch(batch, bin_width_s)  # [R, U, B]
+    n_trials, n_units, n_bins = binned.shape
+    if pairs_arr.shape[0] > 0:
+        if int(pairs_arr.min()) < 0 or int(pairs_arr.max()) >= n_units:
+            raise ValueError(f"pair indices out of bounds for n_units={n_units}")
+        if np.any(pairs_arr[:, 0] == pairs_arr[:, 1]):
+            raise ValueError("pairs must contain distinct neuron indices")
+
+    win_starts, win_bins = _compute_window_grid(n_bins, bin_width_s, window_s, step_s)
+    win_ends = win_starts + win_bins
+    n_win = int(win_starts.shape[0])
+    n_pairs = int(pairs_arr.shape[0])
+
+    win_starts_s = batch.t0 + win_starts.astype(np.float64) * bin_width_s
+    win_centers_s = win_starts_s + 0.5 * (win_bins * bin_width_s)
+    if n_pairs == 0:
+        empty_f = np.zeros((0, n_win), dtype=np.float64)
+        empty_b = np.zeros((0, n_win), dtype=bool)
+        return PairwiseUEABatchResult(
+            pairs=pairs_arr,
+            window_starts_s=win_starts_s,
+            window_centers_s=win_centers_s,
+            n_emp=empty_f,
+            n_exp=empty_f.copy(),
+            p_values=empty_f.copy(),
+            joint_surprise=empty_f.copy(),
+            significant_windows=empty_b,
+            method=canon_method,
+            bin_width_s=bin_width_s,
+            window_s=window_s,
+            step_s=step_s,
+            alpha=alpha,
+            n_trials=n_trials,
+            n_units=n_units,
+        )
+
+    ii = pairs_arr[:, 0]
+    jj = pairs_arr[:, 1]
+
+    # Exact trial-summed pairwise coincidences per bin via batched [B, U, R] @ [B, R, U].
+    # Use float64 when n_trials could exceed exact float32 integer range, float32 otherwise.
+    mm_dtype = np.float32 if n_trials < (1 << 20) else np.float64
+    x_bur = np.ascontiguousarray(binned.transpose(2, 1, 0), dtype=mm_dtype)  # [B, U, R]
+    coinc_buu = np.matmul(x_bur, x_bur.swapaxes(1, 2))  # [B, U, U]
+    coinc_bp = np.rint(coinc_buu[:, ii, jj]).astype(np.int64)  # [B, P]
+    coinc_csum = np.vstack((np.zeros((1, n_pairs), dtype=np.int64), np.cumsum(coinc_bp, axis=0)))
+    n_emp = (coinc_csum[win_ends, :] - coinc_csum[win_starts, :]).T.astype(np.float64)  # [P, W]
+
+    counts_csum = np.concatenate(
+        (
+            np.zeros((n_trials, n_units, 1), dtype=np.int64),
+            np.cumsum(binned.astype(np.int64), axis=2),
+        ),
+        axis=2,
+    )
+    win_counts = counts_csum[:, :, win_ends] - counts_csum[:, :, win_starts]  # [R, U, W]
+
+    if canon_method == "analytic_TrialByTrial":
+        p_hat_wur = np.ascontiguousarray(
+            win_counts.transpose(2, 1, 0), dtype=np.float64
+        ) / float(win_bins)  # [W, U, R]
+        prod_wuu = np.matmul(p_hat_wur, p_hat_wur.swapaxes(1, 2))  # [W, U, U]
+        n_exp = float(win_bins) * prod_wuu[:, ii, jj].T  # [P, W]
+    else:
+        p_avg_uw = win_counts.sum(axis=0, dtype=np.float64) / float(n_trials * win_bins)  # [U, W]
+        n_exp = float(n_trials * win_bins) * (p_avg_uw[ii, :] * p_avg_uw[jj, :])  # [P, W]
+
+    p_values, js = _poisson_upper_tail_and_surprise(n_emp, n_exp)
+    significant = p_values < alpha
+    return PairwiseUEABatchResult(
+        pairs=pairs_arr,
+        window_starts_s=win_starts_s,
+        window_centers_s=win_centers_s,
+        n_emp=n_emp,
+        n_exp=n_exp,
+        p_values=p_values,
+        joint_surprise=js,
+        significant_windows=significant,
+        method=canon_method,
+        bin_width_s=bin_width_s,
+        window_s=window_s,
+        step_s=step_s,
+        alpha=alpha,
+        n_trials=n_trials,
+        n_units=n_units,
+    )
+
+
+def run_assembly_pairwise_uea(
+    batch: SpikeBatch,
+    *,
+    method: UEAMethod = "analytic_trial_by_trial",
+    bin_width_s: float = 0.001,
+    window_s: float = 0.100,
+    step_s: float = 0.005,
+    alpha: float = 0.05,
+) -> UEAResult:
+    """Run Bonferroni-corrected all-pairs UEA with exact null FWER <= alpha for any N >= 2.
+
+    At ``N == 2`` this reduces identically to ``run_uea``; for ``N > 2`` it avoids both
+    order-``N`` ``phi**N`` collapse under MIP and pooled-pair Poisson overdispersion.
+    """
+    n_neurons = batch.n_neurons
+    if n_neurons == 2:
+        return run_uea(
+            batch,
+            method=method,
+            bin_width_s=bin_width_s,
+            window_s=window_s,
+            step_s=step_s,
+            alpha=alpha,
+        )
+
+    i_idx, j_idx = np.triu_indices(n_neurons, k=1)
+    pairs = np.stack((i_idx, j_idx), axis=1)
+    n_pairs = int(pairs.shape[0])
+    pair_res = run_pairs_uea(
+        batch,
+        pairs,
+        method=method,
+        bin_width_s=bin_width_s,
+        window_s=window_s,
+        step_s=step_s,
+        alpha=alpha / float(n_pairs),
+    )
+
+    p_bonf = np.minimum(1.0, float(n_pairs) * np.min(pair_res.p_values, axis=0))
+    js = np.empty_like(p_bonf)
+    zero_mask = p_bonf <= 0.0
+    one_mask = p_bonf >= 1.0
+    mid = ~(zero_mask | one_mask)
+    js[zero_mask] = math.inf
+    js[one_mask] = -math.inf
+    if np.any(mid):
+        js[mid] = np.log10(1.0 - p_bonf[mid]) - np.log10(p_bonf[mid])
+
+    significant = p_bonf < alpha
+    binned = _bin_spike_batch(batch, bin_width_s)
+    win_starts, win_bins = _compute_window_grid(binned.shape[2], bin_width_s, window_s, step_s)
+    k_bin = binned.sum(axis=1, dtype=np.int64)
+    ue_mask = _build_ue_mask(k_bin >= 2, win_starts, win_bins, significant)
+
+    return UEAResult(
+        window_starts_s=pair_res.window_starts_s,
+        window_centers_s=pair_res.window_centers_s,
+        n_emp=pair_res.n_emp.sum(axis=0),
+        n_exp=pair_res.n_exp.sum(axis=0),
+        p_values=p_bonf,
+        joint_surprise=js,
+        significant_windows=significant,
+        ue_mask=ue_mask,
+        method=pair_res.method,
+        bin_width_s=bin_width_s,
+        window_s=window_s,
+        step_s=step_s,
+        alpha=alpha,
+        n_trials=batch.n_trials,
+        n_neurons=n_neurons,
+    )
+
+
 def spike_batch_to_neo_spiketrains(batch: SpikeBatch) -> list[list[Any]]:
     """Convert a ``SpikeBatch`` into nested ``neo.SpikeTrain`` lists ``[trial][neuron]``.
 
@@ -551,9 +762,12 @@ class UEAObserver:
 
 
 __all__ = [
+    "PairwiseUEABatchResult",
     "UEAMethod",
     "UEAObserver",
     "UEAResult",
+    "run_assembly_pairwise_uea",
+    "run_pairs_uea",
     "run_pairwise_uea",
     "run_uea",
     "run_uea_elephant",

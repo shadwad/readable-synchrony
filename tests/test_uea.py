@@ -18,7 +18,14 @@ from readsync.theory import (
     uea_trial_by_trial_inflation_pair,
 )
 from readsync.types import Condition, GenParams, Observer, ObserverOutput, SpikeBatch
-from readsync.uea import UEAObserver, run_pairwise_uea, run_uea, run_uea_elephant
+from readsync.uea import (
+    UEAObserver,
+    run_assembly_pairwise_uea,
+    run_pairs_uea,
+    run_pairwise_uea,
+    run_uea,
+    run_uea_elephant,
+)
 
 
 @pytest.mark.parametrize("method", ["analytic_trial_by_trial", "analytic_trial_average"])
@@ -355,12 +362,124 @@ def test_uea_observer_protocol_and_vectorized_single_trial_scoring() -> None:
     assert not out.causal
 
 
+@pytest.mark.parametrize("method", ["analytic_trial_by_trial", "analytic_trial_average"])
+@pytest.mark.parametrize("bin_width_s", [0.001, 0.005])
+def test_run_pairs_uea_matches_individual_run_uea(method: str, bin_width_s: float) -> None:
+    params = GenParams(
+        n_neurons=5,
+        phi=0.6,
+        nu=10.0,
+        lambda_bar=(12.0, 18.0, 22.0, 15.0, 25.0),
+        cv_g=0.25,
+        tau_g=0.1,
+        tau_s=0.15,
+        dt=0.001,
+    )
+    cond = Condition(
+        name="pairs_uea_agree",
+        regime="trial_structured",
+        gen_params=params,
+        duration_s=0.6,
+        n_trials=20,
+        onset_rate_hz=0.0,
+        lock_window_s=(0.20, 0.25),
+        p_lock=0.9,
+    )
+    batch, _ = generate_batch(cond, make_rngs("dev", cond.condition_hash(), 41))
+    pairs = [(0, 1), (0, 4), (2, 3), (1, 3)]
+    batched = run_pairs_uea(
+        batch,
+        pairs,
+        method=method,  # type: ignore[arg-type]
+        bin_width_s=bin_width_s,
+        window_s=0.100,
+        step_s=0.020,
+        alpha=0.05,
+    )
+    assert batched.n_pairs == len(pairs)
+    for pi, (i, j) in enumerate(pairs):
+        sub = SpikeBatch(x=batch.x[:, [i, j], :], dt=batch.dt, t0=batch.t0)
+        single = run_uea(
+            sub,
+            method=method,  # type: ignore[arg-type]
+            bin_width_s=bin_width_s,
+            window_s=0.100,
+            step_s=0.020,
+            alpha=0.05,
+        )
+        np.testing.assert_allclose(batched.n_emp[pi], single.n_emp, atol=0.0, rtol=0.0)
+        np.testing.assert_allclose(batched.n_exp[pi], single.n_exp, atol=1e-12, rtol=1e-12)
+        np.testing.assert_allclose(batched.p_values[pi], single.p_values, atol=1e-12, rtol=1e-12)
+        np.testing.assert_array_equal(batched.significant_windows[pi], single.significant_windows)
+
+
+def test_run_assembly_pairwise_uea_controls_null_and_detects_mip_large_n() -> None:
+    null_params = GenParams(
+        n_neurons=20,
+        phi=1.0,
+        nu=0.0,
+        lambda_bar=20.0,
+        cv_g=0.0,
+        tau_g=0.1,
+        tau_s=0.2,
+        dt=0.001,
+    )
+    null_cond = Condition(
+        name="assembly_uea_null_n20",
+        regime="ongoing",
+        gen_params=null_params,
+        duration_s=2.0,
+        n_trials=30,
+        onset_rate_hz=0.0,
+    )
+    sig_wins = 0
+    tot_wins = 0
+    for rep in range(10):
+        nb, _ = generate_batch(null_cond, make_rngs("dev", null_cond.condition_hash(), rep))
+        res = run_assembly_pairwise_uea(
+            nb, method="analytic_trial_by_trial", bin_width_s=0.001, window_s=0.100, step_s=0.100
+        )
+        sig_wins += int(res.significant_windows.sum())
+        tot_wins += res.n_windows
+    assert sig_wins / tot_wins <= 0.06
+
+    mip_params = GenParams(
+        n_neurons=20,
+        phi=0.6,
+        nu=6.0,
+        lambda_bar=20.0,
+        cv_g=0.25,
+        tau_g=0.1,
+        tau_s=0.2,
+        dt=0.001,
+    )
+    mip_cond = Condition(
+        name="assembly_uea_mip_n20",
+        regime="trial_structured",
+        gen_params=mip_params,
+        duration_s=1.0,
+        n_trials=30,
+        onset_rate_hz=0.0,
+        lock_window_s=(0.40, 0.45),
+        p_lock=0.9,
+    )
+    mb, _ = generate_batch(mip_cond, make_rngs("dev", mip_cond.condition_hash(), 5))
+    res_pw = run_assembly_pairwise_uea(
+        mb, method="analytic_trial_by_trial", bin_width_s=0.001, window_s=0.100, step_s=0.025
+    )
+    res_order_n = run_uea(
+        mb, method="analytic_trial_by_trial", bin_width_s=0.001, window_s=0.100, step_s=0.025
+    )
+    assert res_pw.any_significant
+    assert float(res_order_n.n_emp.max()) == 0.0
+
+
 def test_adapter_and_spike_time_isolation() -> None:
     src_dir = Path(__file__).resolve().parents[1] / "src" / "readsync"
     forbidden_libs = {"elephant", "neo", "quantities"}
     allowed_lib_files = {"uea.py", "realdata.py"}
 
-    for py_file in sorted(src_dir.glob("*.py")):
+    for py_file in sorted(src_dir.rglob("*.py")):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
             if py_file.name not in allowed_lib_files:

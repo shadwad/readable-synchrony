@@ -11,6 +11,7 @@ import torch
 
 from readsync.generate import generate_batch, generate_from_params
 from readsync.hmm import O2Observer
+from readsync.io import load_results_zarr
 from readsync.metrics import bootstrap_ci, calibrate_threshold, evaluate_scores
 from readsync.oracle import (
     count_batch_pairwise_coincidences,
@@ -36,7 +37,14 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 def _boot_mean_err95(values: np.ndarray, *, seed: int = 0) -> tuple[float, float, float]:
     """Return ``(mean, lower_err, upper_err)`` via 95% percentile bootstrap CI."""
-    ci = bootstrap_ci(values, confidence=0.95, n_resamples=2000, rng=np.random.default_rng(seed))
+    arr = np.asarray(values, dtype=np.float64).ravel()
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return float("nan"), float("nan"), float("nan")
+    if finite.size == 1:
+        val = float(finite[0])
+        return val, 0.0, 0.0
+    ci = bootstrap_ci(finite, confidence=0.95, n_resamples=2000, rng=np.random.default_rng(seed))
     return ci.estimate, max(0.0, ci.estimate - ci.ci_low), max(0.0, ci.ci_high - ci.estimate)
 
 
@@ -785,12 +793,462 @@ def plot_t7_verification(
     _save_fig(fig, output_pdf, output_png)
 
 
+def plot_realdata_parta_params(
+    fit_zarr: Path,
+    output_pdf: Path,
+    *,
+    output_png: Path | None = None,
+) -> None:
+    """Generate Part A realistic-region parameter and UEA characterization figure."""
+    _apply_style()
+    ds = load_results_zarr(fit_zarr, load_into_memory=True, validate_provenance=True)
+
+    fig, axes = plt.subplots(2, 2, figsize=(12.2, 8.2), dpi=200)
+    rand_mask = np.asarray(ds["fit_in_random_sample"].values, dtype=np.bool_)
+    uea_mask = np.asarray(ds["fit_in_uea_top_subset"].values, dtype=np.bool_)
+
+    # Panel A: Selected single-unit firing rates
+    ax = axes[0, 0]
+    rates = np.asarray(ds["unit_mean_rate_hz"].values, dtype=np.float64)
+    ax.hist(rates, bins=16, color="#1f77b4", alpha=0.82, edgecolor="white", linewidth=0.7)
+    med_r = float(np.median(rates))
+    q25_r, q75_r = np.quantile(rates, [0.25, 0.75])
+    ax.axvline(5.0, color="#555555", ls="--", lw=1.2, label="Selection floor (5 Hz)")
+    ax.axvline(
+        med_r,
+        color="#d95f02",
+        ls="-",
+        lw=1.8,
+        label=f"Median {med_r:.1f} Hz (IQR {q25_r:.1f}-{q75_r:.1f})",
+    )
+    ax.set_xlabel(r"Unit mean firing rate $\bar\lambda$ (Hz)")
+    ax.set_ylabel("Count of selected SUAs")
+    ax.set_title(f"A. Selected SUA firing rates ($N={rates.size}$ units)")
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd")
+    ax.grid(True, alpha=0.25, linestyle="--")
+
+    # Panel B: Gain co-modulation (CV_g vs tau_g) on unbiased random pairs
+    ax = axes[0, 1]
+    cv_null = np.asarray(ds["hmm_null_cv_g"].values, dtype=np.float64)[rand_mask]
+    tau_null = np.asarray(ds["hmm_null_tau_g_ms"].values, dtype=np.float64)[rand_mask]
+    cv_full = np.asarray(ds["hmm_full_cv_g"].values, dtype=np.float64)[rand_mask]
+    tau_full = np.asarray(ds["hmm_full_tau_g_ms"].values, dtype=np.float64)[rand_mask]
+
+    tau_null_plot = np.clip(tau_null, 1.0, 5000.0)
+    tau_full_plot = np.clip(tau_full, 1.0, 5000.0)
+    ax.axvspan(
+        20.0, 500.0, color="#e8f4e8", alpha=0.6, label=r"Core grid $\tau_g \in [20, 500]$ ms"
+    )
+    ax.scatter(
+        tau_null_plot,
+        cv_null,
+        s=22,
+        alpha=0.65,
+        color="#1f77b4",
+        edgecolors="white",
+        linewidths=0.35,
+        label=r"Null HMM ($S \equiv 0$)",
+    )
+    ax.scatter(
+        tau_full_plot,
+        cv_full,
+        s=18,
+        alpha=0.55,
+        marker="^",
+        color="#d95f02",
+        edgecolors="white",
+        linewidths=0.3,
+        label=r"Full HMM ($\phi=1$)",
+    )
+    ident = cv_null >= 0.10
+    if np.any(ident):
+        med_cv = float(np.median(cv_null))
+        med_tg = float(np.median(tau_null[ident]))
+        ax.axhline(med_cv, color="#1f77b4", ls=":", lw=1.1)
+        ax.axvline(med_tg, color="#1f77b4", ls=":", lw=1.1)
+        ax.text(
+            0.03,
+            0.95,
+            f"Null median $\\mathrm{{CV}}_g$={med_cv:.2f}\n"
+            f"Median $\\tau_g$ ($\\mathrm{{CV}}_g\\geq 0.1$)={med_tg:.0f} ms",
+            transform=ax.transAxes,
+            va="top",
+            fontsize=8,
+            bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "alpha": 0.9, "ec": "#ccc"},
+        )
+    ax.set_xscale("log")
+    ax.set_xlabel(r"Estimated gain timescale $\tau_g$ (ms, log scale, clipped to $[1, 5000]$)")
+    ax.set_ylabel(r"Estimated gain modulation $\mathrm{CV}_g$")
+    ax.set_title(f"B. Pairwise gain co-modulation (random sample, $n={rand_mask.sum()}$)")
+    ax.legend(
+        frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd", loc="center left"
+    )
+    ax.grid(True, which="major", alpha=0.25, linestyle="--")
+
+    # Panel C: Pairwise UEA across all valid cross-electrode pair-strata
+    ax = axes[1, 0]
+    methods = [str(m) for m in ds.coords["uea_method"].values]
+    bws = [float(b) for b in ds.coords["bin_width_ms"].values]
+    labels = []
+    fracs = []
+    med_excess = []
+    for m_idx, method in enumerate(methods):
+        short_m = "TbT" if "trial_by_trial" in method else "TAvg"
+        for b_idx, bw in enumerate(bws):
+            sig = np.asarray(ds["uea_any_significant"].values[:, :, m_idx, b_idx], dtype=np.bool_)
+            ex = np.asarray(ds["uea_mean_sig_excess_hz"].values[:, :, m_idx, b_idx], dtype=float)
+            labels.append(f"{short_m}\n{bw:g} ms")
+            fracs.append(100.0 * float(sig.mean()))
+            clean_ex = ex[sig & np.isfinite(ex)]
+            med_excess.append(float(np.median(clean_ex)) if clean_ex.size else 0.0)
+
+    x_pos = np.arange(len(labels))
+    width = 0.36
+    bars1 = ax.bar(
+        x_pos - width / 2,
+        fracs,
+        width=width,
+        color="#1f77b4",
+        alpha=0.85,
+        label="Significant pair-strata (%)",
+    )
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(labels)
+    ax.set_ylabel("Pair-strata with $\\geq 1$ sig. window (%)", color="#1f77b4")
+    ax.tick_params(axis="y", labelcolor="#1f77b4")
+    ax.set_ylim(0.0, max(10.0, max(fracs) * 1.32))
+    ax.grid(True, axis="y", alpha=0.25, linestyle="--")
+    for b, val in zip(bars1, fracs, strict=True):
+        ax.text(
+            b.get_x() + b.get_width() / 2,
+            val + 0.6,
+            f"{val:.1f}%",
+            ha="center",
+            va="bottom",
+            fontsize=7.5,
+            color="#1f77b4",
+        )
+
+    ax2 = ax.twinx()
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(True)
+    bars2 = ax2.bar(
+        x_pos + width / 2,
+        med_excess,
+        width=width,
+        color="#d95f02",
+        alpha=0.82,
+        label="Median excess rate in sig. win (Hz)",
+    )
+    ax2.set_ylabel("Median excess coincidence rate in sig. windows (Hz)", color="#d95f02")
+    ax2.tick_params(axis="y", labelcolor="#d95f02")
+    ax2.set_ylim(0.0, max(1.0, max(med_excess) * 1.42))
+    for b, val in zip(bars2, med_excess, strict=True):
+        ax2.text(
+            b.get_x() + b.get_width() / 2,
+            val + 0.03 * max(1.0, max(med_excess)),
+            f"{val:.2f}",
+            ha="center",
+            va="bottom",
+            fontsize=7.5,
+            color="#d95f02",
+        )
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax2.get_legend_handles_labels()
+    ax.legend(
+        h1 + h2,
+        l1 + l2,
+        frameon=True,
+        facecolor="white",
+        framealpha=0.92,
+        edgecolor="#dddddd",
+        loc="upper left",
+        fontsize=7.5,
+    )
+    n_pair_strata = int(ds.sizes["pair"]) * int(ds.sizes["stratum"])
+    ax.set_title(f"C. UEA across all cross-electrode pair-strata ($n={n_pair_strata}$)")
+
+    # Panel D: Full vs Null HMM log-likelihood improvement vs time-averaged excess rate
+    ax = axes[1, 1]
+    dll = np.asarray(ds["hmm_delta_ll"].values, dtype=np.float64)
+    dbic = np.asarray(ds["hmm_delta_bic"].values, dtype=np.float64)
+    daic = 2.0 * dll - 6.0
+    tex = np.asarray(ds["hmm_full_time_avg_excess_hz"].values, dtype=np.float64)
+    # Exact median BIC threshold implied by saved delta_bic = 2 * delta_ll - k * log(N_obs).
+    bic_offsets = dll - 0.5 * dbic
+    finite_bic = bic_offsets[np.isfinite(bic_offsets)]
+    bic_thresh_ll = float(np.median(finite_bic)) if finite_bic.size else 15.0
+
+    rand_only = rand_mask & ~uea_mask
+    n_rand_pos = int((daic[rand_mask] > 0).sum())
+    ax.scatter(
+        tex[rand_only],
+        dll[rand_only],
+        s=24,
+        alpha=0.7,
+        color="#1f77b4",
+        edgecolors="white",
+        linewidths=0.35,
+        label=f"Random pairs ($n={int(rand_mask.sum())}$, $\\Delta$AIC>0: {n_rand_pos})",
+    )
+    if np.any(uea_mask):
+        n_uea_pos = int((daic[uea_mask] > 0).sum())
+        ax.scatter(
+            tex[uea_mask],
+            dll[uea_mask],
+            s=30,
+            alpha=0.82,
+            marker="s",
+            color="#d95f02",
+            edgecolors="white",
+            linewidths=0.35,
+            label=f"UEA-top pairs ($n={int(uea_mask.sum())}$, $\\Delta$AIC>0: {n_uea_pos})",
+        )
+    ax.axhline(
+        3.0,
+        color="#2ca02c",
+        ls=":",
+        lw=1.3,
+        label=r"$\Delta\mathrm{AIC}=0$ ($\Delta\mathrm{LL}=3.0$)",
+    )
+    ax.axhline(
+        bic_thresh_ll,
+        color="#444444",
+        ls="--",
+        lw=1.2,
+        label=rf"$\Delta\mathrm{{BIC}}=0$ ($\Delta\mathrm{{LL}}\approx {bic_thresh_ll:.1f}$)",
+    )
+    ax.set_xlabel(r"Time-averaged pairwise excess rate $P(S=1)\nu$ (Hz)")
+    ax.set_ylabel(
+        r"$\Delta \mathrm{LL} = \mathrm{LL}_{\mathrm{full}} - \mathrm{LL}_{\mathrm{null}}$"
+    )
+    ax.set_title("D. Evidence for excess synchrony over gain-only null HMM")
+    ax.legend(
+        frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd", loc="upper left"
+    )
+    ax.grid(True, alpha=0.25, linestyle="--")
+
+    fig.suptitle(
+        f"Real-data Part A calibration: {ds.attrs.get('dataset', '')} "
+        f"({ds.attrs.get('session_id', '')})",
+        fontsize=11,
+        y=1.01,
+    )
+    _save_fig(fig, output_pdf, output_png)
+
+
+def plot_realdata_parta_ppc(
+    fit_zarr: Path,
+    output_pdf: Path,
+    *,
+    output_png: Path | None = None,
+) -> None:
+    """Generate Part A posterior predictive check figure comparing real data vs HMM simulations."""
+    _apply_style()
+    ds = load_results_zarr(fit_zarr, load_into_memory=True, validate_provenance=True)
+
+    fig, axes = plt.subplots(2, 2, figsize=(12.4, 8.4), dpi=200)
+    rand_mask = np.asarray(ds["fit_in_random_sample"].values, dtype=np.bool_)
+    uea_mask = np.asarray(ds["fit_in_uea_top_subset"].values, dtype=np.bool_)
+    isi_x = np.asarray(ds.coords["isi_bin_ms"].values, dtype=np.float64)
+    ccg_lags = np.asarray(ds.coords["ccg_lag_ms"].values, dtype=np.float64)
+
+    # Panel A: Mean ISI distribution (1-60 ms) highlighting biological refractory period mismatch
+    ax = axes[0, 0]
+    win_isi = isi_x <= 60.0
+    if isi_x.size >= 2:
+        edges_est = np.concatenate(
+            (
+                [isi_x[0] - 0.5 * (isi_x[1] - isi_x[0])],
+                0.5 * (isi_x[:-1] + isi_x[1:]),
+                [isi_x[-1] + 0.5 * (isi_x[-1] - isi_x[-2])],
+            )
+        )
+        all_widths = np.diff(edges_est)
+    else:
+        all_widths = np.ones_like(isi_x)
+    widths = np.maximum(all_widths[win_isi], 1e-6)
+    max_dens = 0.0
+    for tag, label, color, ls in (
+        ("real", "Real data", "#111111", "-"),
+        ("null", "Null HMM ($S\\equiv 0$)", "#1f77b4", "--"),
+        ("full", "Full HMM ($\\phi=1$)", "#d95f02", ":"),
+    ):
+        hist = np.asarray(ds[f"ppc_{tag}_isi_hist"].values, dtype=np.float64)[rand_mask]
+        mean_h = np.nanmean(hist, axis=0)[win_isi]
+        dens = mean_h / widths
+        if np.any(np.isfinite(dens)):
+            max_dens = max(max_dens, float(np.nanmax(dens)))
+        ax.plot(isi_x[win_isi], dens, color=color, ls=ls, lw=1.9, label=label)
+
+    ks_full = float(np.nanmedian(ds["ppc_full_isi_ks"].values[rand_mask]))
+    s3_real = 100.0 * float(np.nanmedian(ds["ppc_real_isi_short_3ms"].values[rand_mask]))
+    s3_full = 100.0 * float(np.nanmedian(ds["ppc_full_isi_short_3ms"].values[rand_mask]))
+    ax.text(
+        0.97,
+        0.72,
+        f"Median ISI<3 ms:\n  Real: {s3_real:.2f}%\n  Full HMM: {s3_full:.2f}%\n"
+        f"Median KS: {ks_full:.3f}",
+        transform=ax.transAxes,
+        ha="right",
+        va="top",
+        fontsize=8,
+        bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "alpha": 0.92, "ec": "#ccc"},
+    )
+    ax.set_ylim(-0.02 * max(max_dens, 0.01), max(max_dens * 1.15, 0.01))
+    ax.set_xlabel("Inter-spike interval (ms)")
+    ax.set_ylabel("Probability density (ms$^{-1}$)")
+    ax.set_title("A. ISI distribution (refractory-period misfit)")
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd")
+    ax.grid(True, alpha=0.25, linestyle="--")
+
+    # Panel B: Baseline-subtracted CCG on selected pair subset
+    ax = axes[0, 1]
+    lag_win = np.abs(ccg_lags) <= 25.0
+    sub_mask = uea_mask if np.any(uea_mask) else rand_mask
+    sub_label = "UEA-top pairs" if np.any(uea_mask) else "Random pairs"
+    for tag, label, color, ls in (
+        ("real", f"Real ({sub_label})", "#111111", "-"),
+        ("null", "Null HMM", "#1f77b4", "--"),
+        ("full", "Full HMM", "#d95f02", "-."),
+    ):
+        ccg = np.asarray(ds[f"ppc_{tag}_ccg_hz"].values, dtype=np.float64)[sub_mask]
+        far = np.asarray(ds[f"ppc_{tag}_ccg_far_hz"].values, dtype=np.float64)[sub_mask][:, None]
+        diff = ccg - far
+        excess = np.nanmean(diff, axis=0)[lag_win]
+        ax.plot(ccg_lags[lag_win], excess, color=color, ls=ls, lw=1.8, label=label)
+        if tag == "real" and diff.shape[0] >= 2:
+            se = np.nanstd(diff, axis=0, ddof=1)[lag_win] / np.sqrt(diff.shape[0])
+            ax.fill_between(
+                ccg_lags[lag_win], excess - 1.96 * se, excess + 1.96 * se, color=color, alpha=0.12
+            )
+
+    ax.axhline(0.0, color="#777777", lw=0.8, ls=":")
+    ax.set_xlabel("Lag (ms)")
+    ax.set_ylabel("Excess CCG rate over far flanks (Hz)")
+    ax.set_title("B. Cross-correlogram (lag-0 vs. jittered flanks)")
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd")
+    ax.grid(True, alpha=0.25, linestyle="--")
+
+    # Panel C: Window coincidence count PMF
+    ax = axes[1, 0]
+    ppc_win_ms = float(ds.attrs.get("ppc_window_ms", 100.0))
+    coinc_k = np.arange(6)
+    x_labels = ["0", "1", "2", "3", "4", r"$\geq 5$"]
+    bar_w = 0.25
+    offsets = {"real": -bar_w, "null": 0.0, "full": bar_w}
+    colors = {"real": "#222222", "null": "#1f77b4", "full": "#d95f02"}
+    names = {"real": "Real data", "null": "Null HMM", "full": "Full HMM"}
+    for tag in ("real", "null", "full"):
+        pmf = np.nanmean(
+            np.asarray(ds[f"ppc_{tag}_win_coinc_pmf"].values, dtype=np.float64)[sub_mask], axis=0
+        )
+        pos = pmf > 0.0
+        ax.bar(
+            coinc_k[pos] + offsets[tag],
+            pmf[pos],
+            width=bar_w,
+            color=colors[tag],
+            alpha=0.85,
+            label=names[tag],
+        )
+    w1_null = float(np.nanmedian(ds["ppc_null_win_coinc_w1"].values[sub_mask]))
+    w1_full = float(np.nanmedian(ds["ppc_full_win_coinc_w1"].values[sub_mask]))
+    ax.text(
+        0.97,
+        0.65,
+        f"Median $W_1$ ({sub_label}):\n  Null: {w1_null:.4f}\n  Full: {w1_full:.4f}",
+        transform=ax.transAxes,
+        ha="right",
+        va="top",
+        fontsize=8,
+        bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "alpha": 0.92, "ec": "#ccc"},
+    )
+    ax.set_yscale("log")
+    ax.set_ylim(2e-6, 2.0)
+    ax.set_xticks(coinc_k)
+    ax.set_xticklabels(x_labels)
+    ax.set_xlabel(f"Coincidences per {ppc_win_ms:g} ms window")
+    ax.set_ylabel("Probability (log scale)")
+    ax.set_title(f"C. Window coincidence distribution ({sub_label})")
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd")
+    ax.grid(True, axis="y", alpha=0.25, linestyle="--")
+
+    # Panel D: Across-trial Fano factors (window and full trial)
+    ax = axes[1, 1]
+    fw_r = np.asarray(ds["ppc_real_fano_window"].values, dtype=np.float64)[rand_mask]
+    fw_f = np.asarray(ds["ppc_full_fano_window"].values, dtype=np.float64)[rand_mask]
+    ft_r = np.asarray(ds["ppc_real_fano_trial"].values, dtype=np.float64)[rand_mask]
+    ft_f = np.asarray(ds["ppc_full_fano_trial"].values, dtype=np.float64)[rand_mask]
+
+    all_vals = np.concatenate([fw_r, fw_f, ft_r, ft_f])
+    finite_vals = all_vals[np.isfinite(all_vals)]
+    if finite_vals.size:
+        span = max(0.2, float(finite_vals.max() - finite_vals.min()))
+        lo = max(0.0, float(finite_vals.min()) - 0.05 * span)
+        hi = float(finite_vals.max()) + 0.08 * span
+    else:
+        lo, hi = 0.0, 3.0
+    ax.plot([lo, hi], [lo, hi], color="#555555", ls="--", lw=1.2, label="Identity ($y=x$)")
+    ax.scatter(
+        fw_r,
+        fw_f,
+        s=20,
+        alpha=0.65,
+        color="#1f77b4",
+        edgecolors="white",
+        linewidths=0.3,
+        label=(
+            f"{ppc_win_ms:g} ms window "
+            f"(med real={np.nanmedian(fw_r):.2f}, sim={np.nanmedian(fw_f):.2f})"
+        ),
+    )
+    ax.scatter(
+        ft_r,
+        ft_f,
+        s=20,
+        alpha=0.65,
+        marker="^",
+        color="#d95f02",
+        edgecolors="white",
+        linewidths=0.3,
+        label=f"Full trial (med real={np.nanmedian(ft_r):.2f}, sim={np.nanmedian(ft_f):.2f})",
+    )
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(lo, hi)
+    ax.set_xlabel("Empirical spike-count Fano factor")
+    ax.set_ylabel("Full-HMM simulated Fano factor")
+    ax.set_title("D. Across-trial spike-count Fano factors (random sample)")
+    ax.legend(
+        frameon=True, facecolor="white", framealpha=0.92, edgecolor="#dddddd", loc="upper left"
+    )
+    ax.grid(True, alpha=0.25, linestyle="--")
+
+    fig.suptitle(
+        f"Real-data Part A posterior predictive checks: {ds.attrs.get('dataset', '')} "
+        f"({ds.attrs.get('session_id', '')})",
+        fontsize=11,
+        y=1.01,
+    )
+    _save_fig(fig, output_pdf, output_png)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate readsync verification figures.")
-    parser.add_argument("figure", choices=["t1", "t2", "t7"], help="Figure target to build.")
+    parser.add_argument(
+        "figure",
+        choices=["t1", "t2", "t7", "parta_params", "parta_ppc"],
+        help="Figure target to build.",
+    )
     parser.add_argument("--pdf", type=Path, required=True, help="Output PDF path.")
     parser.add_argument("--png", type=Path, default=None, help="Optional output PNG path.")
     parser.add_argument("--n-seeds", type=int, default=20, help="Number of dev replicate seeds.")
+    parser.add_argument(
+        "--fit-zarr",
+        type=Path,
+        default=Path("results/realdata/partA_fit.zarr"),
+        help="Input Part A fit Zarr store for real-data diagnostic figures.",
+    )
     args = parser.parse_args()
 
     if args.figure == "t1":
@@ -799,6 +1257,10 @@ def main() -> None:
         plot_t2_verification(args.pdf, output_png=args.png, n_seeds=min(args.n_seeds, 12))
     elif args.figure == "t7":
         plot_t7_verification(args.pdf, output_png=args.png, n_seeds=min(args.n_seeds, 8))
+    elif args.figure == "parta_params":
+        plot_realdata_parta_params(args.fit_zarr, args.pdf, output_png=args.png)
+    elif args.figure == "parta_ppc":
+        plot_realdata_parta_ppc(args.fit_zarr, args.pdf, output_png=args.png)
 
 
 if __name__ == "__main__":
