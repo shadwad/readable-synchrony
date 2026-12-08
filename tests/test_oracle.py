@@ -12,6 +12,7 @@ import torch
 from readsync.generate import generate_batch
 from readsync.oracle import (
     count_all_pairwise_coincidences,
+    count_batch_pairwise_coincidences,
     count_binned_coincidences,
     count_binned_pairwise_coincidences,
     count_order_n_coincidences,
@@ -163,6 +164,8 @@ def test_oracle_window_coincidences_match_t1_discrete_exact() -> None:
     total_counts = sum(
         count_all_pairwise_coincidences(trial, window_s=window_s) for trial in spike_times
     )
+    batch_counts = int(count_batch_pairwise_coincidences(batch, window_s=window_s).sum().item())
+    assert batch_counts == total_counts
     emp_rate_hz = total_counts / (cond.n_trials * cond.duration_s)
     pred_rate_hz = chance_pairwise_window_rate_hz(params, window_s=window_s, discrete_exact=True)
     assert abs(emp_rate_hz - pred_rate_hz) < 0.8

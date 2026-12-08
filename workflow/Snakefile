@@ -9,6 +9,8 @@ PYTHON = sys.executable
 rule all:
     input:
         "figures/t1_inflation.pdf",
+        "figures/t2_delay_null.pdf",
+        "figures/t7_readability.pdf",
 
 
 rule figure_t1:
@@ -17,3 +19,19 @@ rule figure_t1:
         png="figures/t1_inflation.png",
     shell:
         '"{PYTHON}" -m readsync.plots t1 --pdf {output.pdf} --png {output.png}'
+
+
+rule figure_t2:
+    output:
+        pdf="figures/t2_delay_null.pdf",
+        png="figures/t2_delay_null.png",
+    shell:
+        '"{PYTHON}" -m readsync.plots t2 --pdf {output.pdf} --png {output.png}'
+
+
+rule figure_t7:
+    output:
+        pdf="figures/t7_readability.pdf",
+        png="figures/t7_readability.png",
+    shell:
+        '"{PYTHON}" -m readsync.plots t7 --pdf {output.pdf} --png {output.png}'

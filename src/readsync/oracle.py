@@ -152,3 +152,18 @@ def count_binned_pairwise_coincidences(batch: SpikeBatch) -> torch.Tensor:
     """Count total within-bin neuron pairs firing together per trial: sum_t C(k_t, 2)."""
     k = batch.x.sum(dim=1, dtype=torch.int64)  # [trials, T]
     return ((k * (k - 1)) // 2).sum(dim=1)
+
+
+def count_batch_pairwise_coincidences(
+    batch: SpikeBatch,
+    window_s: float,
+    *,
+    delays_s: Sequence[float] | None = None,
+) -> torch.Tensor:
+    """Count exact pairwise coincidences per trial directly from a ``SpikeBatch``."""
+    spike_times = spike_batch_to_spike_times(batch)
+    counts = [
+        count_all_pairwise_coincidences(trial, window_s, delays_s=delays_s)
+        for trial in spike_times
+    ]
+    return torch.tensor(counts, dtype=torch.int64, device=batch.x.device)
