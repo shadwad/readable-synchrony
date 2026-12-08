@@ -757,3 +757,20 @@ def test_dt_convergence_across_1_0p5_0p25_ms() -> None:
     for name, vals in pds.items():
         assert min(vals) > 0.25, f"{name} P_D too low: {vals}"
         assert max(vals) - min(vals) < 0.15, f"{name} P_D diverged across dt: {vals}"
+
+
+def test_derived_evidence_weight_is_not_capped_for_strong_coincidences() -> None:
+    from readsync.circuits import DerivedCircuitParams
+    from readsync.types import GenParams
+
+    weak = GenParams(
+        n_neurons=3, phi=0.3, nu=3.0, lambda_bar=20.0, cv_g=0.0, tau_g=0.1, tau_s=0.3, dt=0.001
+    )
+    strong = GenParams(
+        n_neurons=10, phi=1.0, nu=35.0, lambda_bar=40.0, cv_g=0.0, tau_g=0.1, tau_s=1.0, dt=0.001
+    )
+    w_weak = DerivedCircuitParams.from_gen_params(weak).w_plus
+    w_strong = DerivedCircuitParams.from_gen_params(strong).w_plus
+    assert w_weak >= 2.0
+    assert w_strong > 10.0
+    assert w_strong > w_weak

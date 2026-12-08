@@ -198,7 +198,7 @@ class DerivedCircuitParams:
                 rate_compensation=params.rate_compensation,
             )
         )
-        w_gain = max(2.0, min(10.0, llr_ev))
+        w_gain = max(2.0, llr_ev)
         c0 = max(0.0, params.nu * dt)
 
         return cls(

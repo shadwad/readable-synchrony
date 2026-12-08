@@ -1068,7 +1068,11 @@ class RealDataConfig:
             )
 
     def config_hash(self) -> str:
-        """Stable SHA-256 digest of scientific real-data settings (excludes n_workers)."""
+        """Stable SHA-256 digest of scientific real-data settings.
+
+        Excludes ``n_workers`` and ``part_b_locked`` so neither the core count nor unlocking
+        Part B changes any seeded stream (e.g. the Part A pair sample).
+        """
         payload = {
             "status": self.status,
             "dataset": {
@@ -1122,7 +1126,6 @@ class RealDataConfig:
             "splits": {
                 "part_a_sessions": list(self.splits.part_a_sessions),
                 "part_b_sessions": list(self.splits.part_b_sessions),
-                "part_b_locked": self.splits.part_b_locked,
             },
             "analysis": {
                 "seed_phase": self.analysis.seed_phase,

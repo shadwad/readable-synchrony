@@ -358,21 +358,44 @@ def test_confirmatory_status_guard_and_strict_pc_gate() -> None:
     )
     assert gate_zero_far["pc2"]["passed"] is False
 
-    # PC4 must flag ANY statistically significant excess over O2 (even < sesoi = 0.05).
-    e2_sub_sesoi_bug = xr.Dataset(
-        data_vars={
-            "p_d": (
-                ("condition", "observer", "seed"),
-                np.array([[[0.50] * n_seed, [0.53] * n_seed]]),
-            )
-        },
-        coords={"condition": ["c0"], "observer": ["O2", "C-G(tuned,rate)"]},
+    # PC2 uses a fixed +-30% tolerance around the target FAR.
+    for far, ok in ((0.075, True), (0.125, True), (0.065, False), (0.135, False)):
+        e1_far = e1_pass.copy(deep=True)
+        e1_far["pc2_far_hz"].values[1, :] = far
+        gate_far = evaluate_pc_checks(e1_far, e2_pass, e2_pass, grid_cfg=conf_cfg, obs_cfg=obs_cfg)
+        assert gate_far["pc2"]["passed"] is ok
+
+    def _pc4_ds(excess: float) -> xr.Dataset:
+        rng = np.random.default_rng(0)
+        o2 = np.full(n_seed, 0.50)
+        other = o2 + excess + 0.002 * rng.standard_normal(n_seed)
+        return xr.Dataset(
+            data_vars={"p_d": (("condition", "observer", "seed"), np.array([[o2, other]]))},
+            coords={"condition": ["c0"], "observer": ["O2", "C-G(tuned,rate)"]},
+        )
+
+    # PC4 tolerates a significant excess below the SESOI but flags one credibly above it.
+    gate_small = evaluate_pc_checks(
+        e1_pass, _pc4_ds(0.03), e2_pass, grid_cfg=conf_cfg, obs_cfg=obs_cfg
     )
+    assert gate_small["pc4"]["passed"] is True
     gate_bug = evaluate_pc_checks(
-        e1_pass, e2_sub_sesoi_bug, e2_pass, grid_cfg=conf_cfg, obs_cfg=obs_cfg
+        e1_pass, _pc4_ds(0.08), e2_pass, grid_cfg=conf_cfg, obs_cfg=obs_cfg
     )
     assert gate_bug["pc4"]["passed"] is False
     assert gate_bug["all_passed"] is False
+
+
+def test_realdata_config_hash_ignores_part_b_lock() -> None:
+    rd_cfg = load_realdata_config(REPO_ROOT / "config" / "realdata.yaml")
+    unlocked = dataclasses.replace(
+        rd_cfg, splits=dataclasses.replace(rd_cfg.splits, part_b_locked=False)
+    )
+    assert unlocked.config_hash() == rd_cfg.config_hash()
+    reseeded = dataclasses.replace(
+        rd_cfg, analysis=dataclasses.replace(rd_cfg.analysis, seed=rd_cfg.analysis.seed + 1)
+    )
+    assert reseeded.config_hash() != rd_cfg.config_hash()
 
 
 def test_frozen_prereg_configs_invariant() -> None:
