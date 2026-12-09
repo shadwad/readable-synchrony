@@ -1,4 +1,4 @@
-# Readable Synchrony
+# Can a Neuron Read Spike Synchrony in a Single Trial? Offline Detectability vs Online Readability
 
 Spike-synchrony assemblies can be detected offline, by trial-averaged unitary-event analysis (UEA), yet remain unreadable by a neuron in a single trial. This project quantifies that gap. It uses a rate-compensated Markov-modulated synthetic generator with exact causal and hindsight observers (O1 smoother, O2 forward filter), delay-and-coincidence circuits, learned observers, and a held-out real-data check.
 
