@@ -52,7 +52,7 @@ splits:
     - l101210-001
   part_b_sessions:
     - i140703-001
-  part_b_locked: true
+  part_b_locked: false
 
 analysis:
   seed_phase: dev
