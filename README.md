@@ -64,5 +64,3 @@ uv run snakemake pilot --snakefile workflow/Snakefile --cores 4 --config workers
 uv run snakemake confirmatory_with_e5 --snakefile workflow/Snakefile --cores 4 --config workers=4 e5_device=cpu
 uv run snakemake realdata_partA --snakefile workflow/Snakefile --cores 4
 ```
-
-Everything runs on the CPU except optional network training, which `e5_device=cpu` keeps on the CPU. Results and figures are written to `results/` and `figures/`, which are not tracked. The images above are copies in `assets/img/`.
